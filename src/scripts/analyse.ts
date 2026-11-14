@@ -1,4 +1,4 @@
-import { argTargets, attachUse, collectVariables, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
+import { argShape, argTargets, attachUse, collectVariables, withShape, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
 import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
 import type { Binding, ForeignReceiver, Graph, GraphEdge, Occurrence, Results, Use } from "./types";
@@ -537,6 +537,8 @@ export async function analyse(projectDir: string): Promise<{
    *  several for a whole object passed to a destructured one (gap 26), none
    *  for a property the callee doesn't read. */
   const deferredFeedResolutions = new Map<string, Binding[]>();
+  /** What arrives at those parameters, when it isn't the argument itself. */
+  const deferredShapes = new Map<string, NonNullable<Feed["shape"]>>();
   /** Gap 20: placeholder node id → where an assignment's value goes besides
    *  the field it writes — the enclosing targets, proven or not as they were. */
   const aroundFeeds = new Map<string, Feed[]>();
@@ -603,6 +605,8 @@ export async function analyse(projectDir: string): Promise<{
         if (!realParams) continue;
         // Set the key value pair HERE ("file.ts:-1": the parameters it reaches)
         deferredFeedResolutions.set(nodeId(binding.file, d.id), realParams);
+        const arrives = argShape(realDec, d.argIndex, d.key);
+        if (arrives) deferredShapes.set(nodeId(binding.file, d.id), arrives);
       }
 
       realDec.uses.push(...binding.uses);
@@ -662,8 +666,11 @@ export async function analyse(projectDir: string): Promise<{
     for (const d of fileResults.deferredCallFeeds) {
       if (d.member === undefined) continue;
       const cls = calledClass(d.callee, d.receiver);
-      const realParams = argTargets(cls && methodOfClass(cls, d.member), d.argIndex, d.key);
+      const method = cls && methodOfClass(cls, d.member);
+      const realParams = argTargets(method, d.argIndex, d.key);
       if (realParams) deferredFeedResolutions.set(nodeId(d.callee.file, d.id), realParams);
+      const arrives = argShape(method, d.argIndex, d.key);
+      if (realParams && arrives) deferredShapes.set(nodeId(d.callee.file, d.id), arrives);
     }
     // The method name is a use of the method and carries the call's result on.
     // With no such method it is dropped, as the engine drops one it can't resolve.
@@ -712,15 +719,16 @@ export async function analyse(projectDir: string): Promise<{
     // Gap 20: an assignment's value also goes where the expression around it does.
     const around = (aroundFeeds.get(key) ?? []).flatMap(expandDeferred);
     if (realParams) {
+      const arrives = deferredShapes.get(key);
       return [
-        ...realParams.map((p) => ({ ...fed, name: p.name, file: p.file, line: p.line, start: p.start })),
-        ...around,
+        ...realParams.map((p) => withShape({ ...fed, name: p.name, file: p.file, line: p.line, start: p.start }, arrives)),
+        ...around.map((e) => withShape(e, fed.shape)),
       ];
     }
-    if (aroundFeeds.has(key)) return around;
+    if (aroundFeeds.has(key)) return around.map((e) => withShape(e, fed.shape));
     const fallback = deferredFallbacks.get(key);
     if (!fallback) return [fed];
-    return fallback.flatMap(expandDeferred).map((e) => ({ ...e, inferred: true }));
+    return fallback.flatMap(expandDeferred).map((e) => ({ ...withShape(e, fed.shape), inferred: true }));
   };
 
   for (const fileResults of Object.values(treeResults)) {
@@ -792,6 +800,7 @@ export async function analyse(projectDir: string): Promise<{
         const occurrence: Occurrence = { file: use.file, line: use.line, code: codeAt(use.file, use.line) };
         if (fed.call !== undefined) occurrence.argOf = fed.call;
         if (use.call !== undefined) occurrence.resultOf = use.call;
+        if (fed.shape && fed.shape !== "same") occurrence.shape = fed.shape;
         edge.occurrences.push(occurrence);
         allInferred.set(key, (allInferred.get(key) ?? true) && fed.inferred === true);
       }
@@ -800,6 +809,10 @@ export async function analyse(projectDir: string): Promise<{
   // Stamped only when true, so a proven edge keeps the shape it always had.
   for (const [key, edge] of edgesByKey) {
     if (allInferred.get(key)) edge.inferred = true;
+    // What arrives, when every occurrence agrees and it isn't the value itself.
+    const shapes = new Set(edge.occurrences.map((o) => o.shape ?? "same"));
+    const [only] = shapes;
+    if (shapes.size === 1 && only !== "same") edge.shape = only;
   }
   graph.edges.push(...edgesByKey.values());
 

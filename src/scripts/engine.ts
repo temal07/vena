@@ -1,4 +1,4 @@
-import type { Binding, Kind, Scope, Results, ReExport, Use, ForeignReceiver, ParamSlot } from "./types";
+import type { Binding, Kind, Scope, Results, ReExport, Use, ForeignReceiver, ParamSlot, FlowShape } from "./types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { resolve, dirname, isAbsolute } from "path";
 import { BUILTIN_METHODS, KNOWN_GLOBALS } from "./globals";
@@ -752,6 +752,17 @@ function slotOf(param: TSESTree.Parameter, names: Binding[]): ParamSlot {
  * the caller's fallback applies, as for an unknown call. An empty list is an
  * answer — the value reaches no parameter.
  */
+/**
+ * What arrives at those parameters: one property of an object-literal argument
+ * landing in a parameter that doesn't destructure it arrives inside the object.
+ */
+export function argShape(fn: Binding | undefined, index: number, key?: string): FlowShape | undefined {
+    if (key === undefined) return undefined;
+    const slots = fn?.slots;
+    const slot = slots?.[index] ?? (slots?.[slots.length - 1]?.rest ? slots[slots.length - 1] : undefined);
+    return slot && !slot.keys ? "contained" : undefined;
+}
+
 export function argTargets(fn: Binding | undefined, index: number, key?: string): Binding[] | undefined {
     const slots = fn?.slots;
     if (!slots) {
@@ -886,6 +897,123 @@ function makeBinding(
     };
 }
 
+const SHAPE_ORDER: FlowShape[] = ["same", "part", "contained", "result", "computed"];
+
+/** The stronger of two shapes: nested changes keep the strongest. */
+export function strongerShape(a: FlowShape | undefined, b: FlowShape | undefined): FlowShape {
+    return SHAPE_ORDER[Math.max(SHAPE_ORDER.indexOf(a ?? "same"), SHAPE_ORDER.indexOf(b ?? "same"))]!;
+}
+
+/**
+ * What the value read at the top of `ancestors` becomes by the time it reaches
+ * the place it flows into — read from the syntax between them. Walks up from
+ * the read to the nearest point where flow lands (an argument, a declarator's
+ * initialiser, an assignment's right side, a return, a field initialiser).
+ * `start` is the shape at the read itself: `result` for a method name, whose
+ * value is the call's.
+ */
+function shapeHere(start: FlowShape = "same"): FlowShape {
+    let shape = start;
+    for (let i = ancestors.length - 1; i > 0; i--) {
+        const child = ancestors[i]!;
+        const parent = ancestors[i - 1]!;
+        switch (parent.type) {
+            // Where flow lands: stop.
+            case "CallExpression":
+            case "NewExpression":
+                if (parent.callee === child) {
+                    shape = strongerShape(shape, "result");
+                    break;
+                }
+                // `x.m()`'s receiver, walked straight from the call: the call
+                // computes something from it.
+                if (parent.callee.type === "MemberExpression" && parent.callee.object === child) {
+                    return strongerShape(shape, "computed");
+                }
+                // An argument — or, walked straight from the call, the value of
+                // one property of an object-literal argument (gap 26).
+                return shape;
+            // The walker visits a declarator's initialiser straight from the
+            // declaration, so the declarator itself isn't on the stack.
+            case "VariableDeclaration":
+            case "VariableDeclarator":
+            case "PropertyDefinition":
+            case "ReturnStatement":
+            case "ExportDefaultDeclaration":
+            case "AssignmentPattern":
+                return shape;
+            case "AssignmentExpression":
+                if (parent.right === child) return shape;
+                return strongerShape(shape, "computed");
+            case "ArrowFunctionExpression":
+                return shape;
+            // The same value, passed along.
+            case "AwaitExpression":
+            case "TSNonNullExpression":
+            case "TSAsExpression":
+            case "TSSatisfiesExpression":
+            case "TSTypeAssertion":
+            case "ChainExpression":
+            case "LogicalExpression":
+                break;
+            case "ConditionalExpression":
+                if (parent.test === child) return strongerShape(shape, "computed");
+                break;
+            case "SequenceExpression":
+                if (parent.expressions[parent.expressions.length - 1] !== child) return strongerShape(shape, "computed");
+                break;
+            case "MemberExpression":
+                if (parent.object !== child) return strongerShape(shape, "computed");
+                // `x.m()` is the method's result; `x.p` is a part of x.
+                {
+                    const grand = ancestors[i - 2];
+                    const called = grand?.type === "CallExpression" && grand.callee === parent;
+                    shape = strongerShape(shape, called ? "computed" : "part");
+                }
+                break;
+            // Inside an object or array. Gap 26 splits an object-literal
+            // argument by property, so there the property's value lands itself.
+            case "Property": {
+                const object = ancestors[i - 2];
+                const call = ancestors[i - 3];
+                const isArgPiece = object?.type === "ObjectExpression" && !parent.computed && parent.value === child &&
+                    (call?.type === "CallExpression" || call?.type === "NewExpression") &&
+                    (call.arguments as TSESTree.Node[]).includes(object);
+                if (isArgPiece) return shape;
+                shape = strongerShape(shape, "contained");
+                break;
+            }
+            case "ObjectExpression":
+            case "ArrayExpression":
+            case "SpreadElement":
+                shape = strongerShape(shape, "contained");
+                break;
+            default:
+                return strongerShape(shape, "computed");
+        }
+    }
+    return shape;
+}
+
+/** `fed`, its shape combined with `outer` — the stronger of the two. */
+export function withShape<T extends { shape?: FlowShape }>(fed: T, outer: FlowShape | undefined): T {
+    const shape = strongerShape(fed.shape, outer);
+    if (shape === "same") {
+        if (fed.shape === undefined) return fed;
+        const { shape: _drop, ...rest } = fed;
+        return rest as T;
+    }
+    return { ...fed, shape };
+}
+
+/** A feed for `target` from the read being walked, with its shape. */
+function stampedFeed(target: Binding, start?: FlowShape): Feed {
+    const fed = feedOf(target, currentFeedsInferred);
+    const shape = shapeHere(start);
+    if (shape !== "same") fed.shape = shape;
+    return fed;
+}
+
 // Build a Use from an Identifier-like node.
 function makeUse(idNode: any): Use {
     return {
@@ -924,6 +1052,7 @@ export function collectVariables(
     fieldWrites = [];
     fieldReads = [];
     fieldThroughWrites = [];
+    ancestors = [];
     memberReads = [];
     memberWrites = [];
     pendingForeignWrites = [];
@@ -1048,8 +1177,9 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
             continue;
         }
         const params = argTargets(callee, call.argIndex, call.key);
+        const arrives = argShape(callee, call.argIndex, call.key);
         answers.set(call.id, params
-            ? params.map((param) => ({ ...feedOf(param, false), call: call.site.start }))
+            ? params.map((param) => withShape({ ...feedOf(param, false), call: call.site.start }, arrives))
             : call.storeTarget
                 ? [feedOf(call.storeTarget, false)]
                 : call.fallback.map((target) => feedOf(target, true)));
@@ -1098,7 +1228,8 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
     const expand = (fed: Feed): Feed[] => {
         const answer = fed.file === currentFile ? answers.get(fed.start) : undefined;
         if (!answer) return [fed];          // a real target, or gap 16's to resolve
-        const expanded = answer.flatMap(expand);
+        // The answer says where the value lands; the placeholder knew what it was.
+        const expanded = answer.flatMap(expand).map((e) => withShape(e, fed.shape));
         return fed.inferred ? expanded.map((e) => ({ ...e, inferred: true })) : expanded;
     };
 
@@ -1157,7 +1288,23 @@ function popScope(results: Results, stack: Scope[]): void {
     results.declarations.push(...stack.pop()!.declarations);
 }
 
+/** The nodes being walked, outermost first — what shapeHere reads. */
+let ancestors: TSESTree.Node[] = [];
+
 function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): void {
+    if (node === null || node === undefined || typeof node !== "object" || Array.isArray(node)) {
+        walkNode(node, results, stack);
+        return;
+    }
+    ancestors.push(node);
+    try {
+        walkNode(node, results, stack);
+    } finally {
+        ancestors.pop();
+    }
+}
+
+function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     // 1. null / undefined — skip
     if (node === null || node === undefined) {
         return;
@@ -1185,7 +1332,7 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             // Inferred is set only when true, so a proven feed stays exactly the
             // shape it has always been and graph.json doesn't grow a false on
             // every use.
-            use.feeds = currentFeedTargets.map(t => feedOf(t, currentFeedsInferred));
+            use.feeds = currentFeedTargets.map(t => stampedFeed(t));
         }
         if (currentCallee?.identifier === node) use.call = currentCallee.call;
         // 
@@ -1724,7 +1871,7 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
                 const property = node.callee.property as TSESTree.Identifier;
                 const use = makeUse(property);
                 if (currentFeedTargets.length > 0) {
-                    use.feeds = currentFeedTargets.map(t => feedOf(t, currentFeedsInferred));
+                    use.feeds = currentFeedTargets.map(t => stampedFeed(t, "result"));
                 }
                 use.call = node.range[0];
                 pendingCallees.push({ site, use, inReturnStatement, fn: currentFunction });
@@ -1977,7 +2124,7 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             const use = makeUse(node.property);
             use.name = name;
             if (currentFeedTargets.length > 0) {
-                use.feeds = currentFeedTargets.map(t => feedOf(t, currentFeedsInferred));
+                use.feeds = currentFeedTargets.map(t => stampedFeed(t));
             }
             fieldReads.push({ cls: thisClass!, use, inReturnStatement, fn: currentFunction });
             return;
@@ -1989,7 +2136,7 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             const use = makeUse(node.property);
             use.name = memberName;
             if (currentFeedTargets.length > 0) {
-                use.feeds = currentFeedTargets.map(t => feedOf(t, currentFeedsInferred));
+                use.feeds = currentFeedTargets.map(t => stampedFeed(t));
             }
             memberReads.push({
                 object: node.object, name: memberName, use, chain: chainOf(stack), thisClass,

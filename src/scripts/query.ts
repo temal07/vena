@@ -44,14 +44,14 @@
  * turns the answer into a guaranteed subset of the truth instead of a guess.
  */
 
-import type { Binding } from "./types";
+import type { Binding, FlowShape } from "./types";
 import { relative } from "path";
 
 // Mirrors the shapes flow.ts serializes — kept local because they describe
 // the on-disk artifact, not the in-memory analysis model in types.ts.
 export type GraphNode = Binding & { id: string };
-export type Occurrence = { file: string; line: number; code: string; argOf?: number; resultOf?: number };
-export type GraphEdge = { source: string; target: string; occurrences: Occurrence[]; inferred?: boolean };
+export type Occurrence = { file: string; line: number; code: string; argOf?: number; resultOf?: number; shape?: FlowShape };
+export type GraphEdge = { source: string; target: string; occurrences: Occurrence[]; inferred?: boolean; shape?: FlowShape };
 export type Graph = { root: string; nodes: GraphNode[]; edges: GraphEdge[] };
 
 export type Direction = "forward" | "backward";
@@ -343,7 +343,10 @@ export function traverse(
             const next = index.byId.get(direction === "forward" ? edge.target : edge.source);
             if (!next) return;
             const at = edge.occurrences[0];
-            const label = at ? `${arrow} via \`${at.code}\` ` : `${arrow} `;
+            // What arrives by this hop — the value itself unlabelled.
+            const shapes = [...new Set(edge.occurrences.map((o) => o.shape ?? "same"))].filter((s) => s !== "same");
+            const shaped = shapes.length > 0 ? `${arrow} [${shapes.join("|")}]` : arrow;
+            const label = at ? `${shaped} via \`${at.code}\` ` : `${shaped} `;
             if (direction === "forward") {
                 // An argument entering a parameter enters that call. The same
                 // edge can also hold a write inside the body, which doesn't.
@@ -470,7 +473,11 @@ const USAGE =
     `  --max N       maximum nodes printed (default ${DEFAULT_MAX})\n` +
     "\n" +
     "Output marked `~inferred` passed through a call vena could not resolve, so the\n" +
-    "hop is assumed rather than proven. `--strict` omits those.";
+    "hop is assumed rather than proven. `--strict` omits those.\n" +
+    "\n" +
+    "A hop says what arrives when it isn't the value itself: [part] one property or\n" +
+    "element of it, [contained] it inside an object or array, [result] the result\n" +
+    "of calling it, [computed] something new computed from it.";
 
 /** Flags carry a value or they don't; one set can't drive both cases. */
 const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s"]);

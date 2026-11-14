@@ -562,3 +562,24 @@ test("fields: backward from a method's result reaches only the argument it retur
     expect(sources).toContain("a@5");
     expect(sources).not.toContain("b@6");
 });
+
+/* --------------------------------------------------------------- shapes */
+
+// A trace says what arrives at each hop, not only where: `-> [part]` for one
+// property of the value, `[computed]` for something new made from it.
+test("formatTrace: each hop is labelled with what arrives", async () => {
+    const dir = `${tmpdir()}/vena-shape-${crypto.randomUUID()}`;
+    await Bun.write(`${dir}/a.ts`, [
+        "const share = { id: 1, name: 'x' }",   // 1
+        "const id = share.id",                  // 2
+        "const label = `#${id}`",               // 3
+        "const same = share",                   // 4
+    ].join("\n"));
+    const { graph } = await analyse(dir);
+    await rm(dir, { recursive: true, force: true });
+    const start = resolveTarget(graph, "a.ts:1")[0]!;
+    const lines = formatTrace(graph, traverse(graph, indexGraph(graph), start));
+    expect(lines.some((l) => l.includes("-> [part] via") && l.includes("id [variable]"))).toBe(true);
+    expect(lines.some((l) => l.includes("-> [computed] via") && l.includes("label [variable]"))).toBe(true);
+    expect(lines.some((l) => /-> via .* same \[variable\]/.test(l))).toBe(true);
+});
