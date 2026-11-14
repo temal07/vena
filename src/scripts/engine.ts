@@ -216,6 +216,15 @@ let fieldWrites: FieldWrite[] = [];
 /** A read of `this.x`, attached to the field once it is known. */
 type FieldRead = { cls: number; use: Use; inReturnStatement: boolean; fn: Binding | null };
 let fieldReads: FieldRead[] = [];
+/**
+ * A write *through* `this.x` — `this.x.push(v)`, `this.x[k] = v`,
+ * `(this.x ??= {})[k] = v` — changes what the field holds, so `v` feeds the
+ * field. Unlike `this.x = v` it never declares one: `this.x` may be a getter,
+ * or a field of a class in another file. With no field, the placeholder falls
+ * back to the enclosing targets, as the write did before.
+ */
+type FieldThroughWrite = { cls: number; name: string; id: number; fallback: Binding[]; fallbackInferred: boolean };
+let fieldThroughWrites: FieldThroughWrite[] = [];
 
 /**
  * A shallow copy of the scope stack, shared between every note filed while the
@@ -361,6 +370,32 @@ function fieldNameOf(key: TSESTree.Node): string | undefined {
     return undefined;
 }
 
+/** Methods that put their arguments into the object they're called on. */
+const STORING_METHODS = new Set(["push", "unshift", "add", "set"]);
+
+/**
+ * The field `expr` names, when it is `this.x` — seen through `this.x!` and
+ * through a logical assignment `(this.x ??= {})`, whose value is the field's.
+ */
+function thisFieldOf(expr: TSESTree.Node): string | undefined {
+    if (expr.type === "TSNonNullExpression") return thisFieldOf(expr.expression);
+    if (expr.type === "AssignmentExpression" && ["??=", "||=", "&&="].includes(expr.operator)) {
+        return thisFieldOf(expr.left);
+    }
+    if (expr.type === "MemberExpression" && expr.object.type === "ThisExpression" && !expr.computed && thisClass !== null) {
+        return fieldNameOf(expr.property);
+    }
+    return undefined;
+}
+
+/** A placeholder target for a write through field `name`, resolved in resolveFields. */
+function throughWriteTarget(name: string, fallback: Binding[], fallbackInferred: boolean): Binding {
+    const target = placeholder(name);
+    target.kind = "field";
+    fieldThroughWrites.push({ cls: thisClass!, name, id: target.start, fallback, fallbackInferred });
+    return target;
+}
+
 function noteFieldName(cls: number, name: string): void {
     let names = fieldNames.get(cls);
     if (!names) fieldNames.set(cls, names = new Set());
@@ -440,6 +475,13 @@ function resolveFields(results: Results): Map<number, Feed[]> {
         const named = methodBindings.filter((m) => m.binding.name === read.use.name).map((m) => m.binding);
         const method = methodOfClass(read.cls, named);
         if (method) attachUse(method, read.use, read.inReturnStatement, read.fn);
+    }
+    // Writes through a field feed it only when it exists; see FieldThroughWrite.
+    for (const write of fieldThroughWrites) {
+        const field = fieldFor(write.cls, write.name);
+        answers.set(write.id, field
+            ? [feedOf(field, false)]
+            : write.fallback.map((t) => feedOf(t, write.fallbackInferred)));
     }
     return answers;
 }
@@ -625,6 +667,7 @@ export function collectVariables(
     fieldNames = new Map();
     fieldWrites = [];
     fieldReads = [];
+    fieldThroughWrites = [];
     chainCache = null;
     // Same reasoning for the walk state. A balanced walk leaves both at their
     // initial value anyway; resetting means a file that threw mid-walk can't
@@ -1266,6 +1309,27 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             return;
         }
 
+        // `this.items.push(x)`, `this.cache.set(k, v)`: the arguments go into
+        // the field's value. Built-in containers, so nothing to resolve; the
+        // receiver is still walked, as any member call's is.
+        const storedInto = node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+            calleeName !== undefined && STORING_METHODS.has(calleeName)
+            ? thisFieldOf(node.callee.object)
+            : undefined;
+        if (storedInto !== undefined && node.callee.type === "MemberExpression") {
+            const save = currentFeedTargets;
+            const saveInferred = currentFeedsInferred;
+            for (const arg of node.arguments) {
+                currentFeedTargets = [throughWriteTarget(storedInto, save, true)];
+                currentFeedsInferred = false;
+                walkVariables(arg, results, stack);
+            }
+            currentFeedTargets = save;
+            currentFeedsInferred = saveInferred;
+            walkVariables(node.callee.object, results, stack);
+            return;
+        }
+
         if (calleeName !== undefined) {
             // Resolved after the walk (resolvePendingCalls), never here: see
             // CallSite. Every argument gets a placeholder target in the meantime.
@@ -1530,6 +1594,14 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
                 fieldWrites.push({ cls: thisClass, name, property: node.left.property, id: target.start });
                 noteFieldName(thisClass, name);
                 currentFeedTargets = [target];
+                currentFeedsInferred = false;
+            }
+        } else if (node.left.type === "MemberExpression") {
+            // `this.x[k] = v`, `this.x.p = v`, `(this.x ??= {})[k] = v`: a write
+            // through the field changes what it holds.
+            const name = thisFieldOf(node.left.object);
+            if (name !== undefined) {
+                currentFeedTargets = [throughWriteTarget(name, previous, previousInferred)];
                 currentFeedsInferred = false;
             }
         }

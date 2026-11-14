@@ -1669,3 +1669,50 @@ test("gap 25: reading this.m without calling it is a use of the method", () => {
     expect(feedsWithMarks(`class A { handle(e) { return e } go() { const cb = this.handle; return cb } }`))
         .toContain("handle -> cb");
 });
+
+// ==== Gap 20, continued: writes through a field, and typed receivers ====
+
+// `this.items.push(x)` changes what the field holds. It used to reach nothing:
+// the call was an unknown method, and the statement had no target to fall back
+// to. Outline's ApiClient queues every batched request this way.
+test("gap 20: pushing into a field's array feeds the field", () => {
+    expect(feedsWithMarks(`class Q { items = []; add(x) { this.items.push(x) } }`)).toContain("x -> items");
+});
+
+test("gap 20: a write through a non-null field feeds the field", () => {
+    expect(feedsWithMarks(`class Q { queue?: any[]; add(x) { this.queue!.push(x) } }`)).toContain("x -> queue");
+});
+
+test("gap 20: Map.set and Set.add on a field feed the field", () => {
+    const edges = feedsWithMarks(`class C { cache = new Map(); seen = new Set(); put(k, v) { this.cache.set(k, v); this.seen.add(k) } }`);
+    expect(edges).toEqual(expect.arrayContaining(["v -> cache", "k -> cache", "k -> seen"]));
+});
+
+// Hono's HonoRequest: `(this.#validatedData ??= {})[target] = data`, read back
+// by `return this.#validatedData?.[target]`.
+test("gap 20: an indexed write into a field feeds the field", () => {
+    expect(feedsWithMarks(`class R { #data = {}; put(k, v) { this.#data[k] = v } }`)).toContain("v -> #data");
+});
+
+test("gap 20: a write through a logical assignment to a field feeds the field", () => {
+    const edges = feedsWithMarks(`class R { #data; put(k, v) { (this.#data ??= {})[k] = v } get(k) { const out = this.#data?.[k]; return out } }`);
+    expect(edges).toContain("v -> #data");
+    expect(edges).toContain("#data -> out");
+});
+
+test("gap 20: a property write into a field's object feeds the field", () => {
+    expect(feedsWithMarks(`class S { opts = {}; mode(v) { this.opts.mode = v } }`)).toContain("v -> opts");
+});
+
+// A read alone makes no field (gap 20's rule), and neither does a write through
+// one: `this.unknown` may be a getter or a field of a class in another file.
+test("gap 20: a write through an undeclared, unwritten field invents no field", () => {
+    const edges = feedsWithMarks(`class T { go(v) { this.unknown.push(v); this.other[1] = v } }`);
+    expect(edges.filter((e) => e.includes("unknown") || e.includes("other"))).toEqual([]);
+});
+
+// With no field to feed, a storing call is an unknown call again: its argument
+// passes through to the call's target, inferred, exactly as before.
+test("gap 20: a storing call on a missing field still passes through, inferred", () => {
+    expect(feedsWithMarks(`class T { go(v) { const n = this.unknown.push(v); return n } }`)).toContain("~v -> n");
+});
