@@ -1964,3 +1964,99 @@ test("gap 26: a method's destructured parameter maps by key across files", async
     expect(edges).toEqual(expect.arrayContaining(["i -> id", "n -> name"]));
     expect(edges).not.toContain("n -> id");
 });
+
+// ==== Edge shapes: what arrives, not only where ====
+
+// An edge said a value reached a target, never what arrived: the value itself,
+// a part of it, something computed from it. `title -> title` and
+// `title.trim() -> title` looked the same. Each feed now says.
+/** `name -[shape]-> target`, `->` alone for the value itself; `~` for inferred. */
+function feedsWithShapes(source: string): string[] {
+    const ast = parse(source, { loc: true, range: true });
+    const results = collectVariables(ast as any, "/test.ts");
+    const output: string[] = [];
+    for (const decl of results.declarations) {
+        for (const use of decl.uses) {
+            for (const fed of use.feeds ?? []) {
+                const arrow = fed.shape && fed.shape !== "same" ? `-[${fed.shape}]->` : "->";
+                output.push(`${fed.inferred ? "~" : ""}${decl.name} ${arrow} ${fed.name}`);
+            }
+        }
+    }
+    return output.sort();
+}
+
+test("shape: the value itself carries no label, through await, `!`, `as`, `??` and ternaries", () => {
+    expect(feedsWithShapes(`const a = 1; const b = 2; const c = true; async function f() { const x = await a; const y = (b as any)!; const z = c ? a : b ?? a; return x }`))
+        .toEqual(expect.arrayContaining(["a -> x", "b -> y", "a -> z", "b -> z"]));
+});
+
+test("shape: an argument reaching a parameter is the value itself", () => {
+    expect(feedsWithShapes(`function g(p) { return p } const a = 1; g(a);`)).toContain("a -> p");
+});
+
+test("shape: reading a property gives a part", () => {
+    expect(feedsWithShapes(`const share = { id: 1 }; const id = share.id; const k = share["id"];`))
+        .toEqual(expect.arrayContaining(["share -[part]-> id", "share -[part]-> k"]));
+});
+
+test("shape: putting a value in an object or array contains it", () => {
+    expect(feedsWithShapes(`const data = 1; const req = { body: data }; const list = [data]; const copy = { ...req };`))
+        .toEqual(expect.arrayContaining(["data -[contained]-> req", "data -[contained]-> list", "req -[contained]-> copy"]));
+});
+
+test("shape: arithmetic, templates and method calls compute something new", () => {
+    expect(feedsWithShapes(`const title = " a "; const n = 1; const t = title.trim(); const s = \`x\${title}\`; const m = n + 1; const u = -n;`))
+        .toEqual(expect.arrayContaining(["title -[computed]-> t", "title -[computed]-> s", "n -[computed]-> m", "n -[computed]-> u"]));
+});
+
+test("shape: a call's result is labelled as one", () => {
+    const edges = feedsWithShapes(`function make() { return 1 } const out = make();`);
+    expect(edges).toContain("make -[result]-> out");
+});
+
+// The strongest change wins: a part of a value, put in an object, is contained;
+// a part of a value, computed with, is computed.
+test("shape: nested changes keep the strongest", () => {
+    expect(feedsWithShapes(`const share = { id: 1 }; const req = { id: share.id }; const n = share.id + 1;`))
+        .toEqual(expect.arrayContaining(["share -[contained]-> req", "share -[computed]-> n"]));
+});
+
+// Gap 26: `f({ title: t })` into a destructured `{ title }` hands over `t`
+// itself; into a plain `opts` parameter, `t` arrives inside the object.
+test("shape: an object-literal argument's property is the value itself for a destructured parameter, contained for a plain one", () => {
+    expect(feedsWithShapes(`function f({ title }) { return title } const t = 1; f({ title: t });`)).toContain("t -> title");
+    expect(feedsWithShapes(`function f(opts) { return opts } const t = 1; f({ title: t });`)).toContain("t -[contained]-> opts");
+});
+
+test("shape: a field read through `this` and a typed receiver", () => {
+    const edges = feedsWithShapes(`class C { v = 1; go() { const a = this.v; const b = this.v.length; return a } }`);
+    expect(edges).toEqual(expect.arrayContaining(["v -> a", "v -[part]-> b"]));
+});
+
+// Shapes reach the graph: each occurrence says what arrived there, and an edge
+// whose every occurrence agrees says it too.
+test("shape: graph edges carry the shape their occurrences agree on", async () => {
+    const dir = await fixtureDir({ "a.ts": `const share = { id: 1 }; const id = share.id; const same = share;` });
+    const { graph } = await analyse(dir);
+    await rm(dir, { recursive: true, force: true });
+    const byId = new Map(graph.nodes.map((n) => [n.id, n.name]));
+    const shaped = graph.edges.map((e) => `${byId.get(e.source)} ${e.shape ? `-[${e.shape}]->` : "->"} ${byId.get(e.target)}`);
+    expect(shaped).toEqual(expect.arrayContaining(["share -[part]-> id", "share -> same"]));
+});
+
+test("shape: an argument to an imported function keeps the shape it had at the call", async () => {
+    const edges = await crossFileEdgesWithShapes({
+        "util.ts": `export function greet(name) { return name }`,
+        "main.ts": `import { greet } from "./util"; const who = { n: "ada" }; greet(who.n);`,
+    });
+    expect(edges).toContain("who -[part]-> name");
+});
+
+async function crossFileEdgesWithShapes(files: Record<string, string>): Promise<string[]> {
+    const dir = await fixtureDir(files);
+    const { graph } = await analyse(dir);
+    await rm(dir, { recursive: true, force: true });
+    const byId = new Map(graph.nodes.map((n) => [n.id, n.name]));
+    return graph.edges.map((e) => `${byId.get(e.source)} ${e.shape ? `-[${e.shape}]->` : "->"} ${byId.get(e.target)}`).sort();
+}
