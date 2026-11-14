@@ -84,6 +84,9 @@ export interface Binding {
      *  both named functions and anonymous functions assigned to a variable
      *  (`const foo = () => {}`). */
     params?: Binding[];
+    /** On a parameter only: it is `...rest`, so every argument from its
+     *  position on lands in it (gap 25). */
+    rest?: boolean;
     /** For methods only: the class the method belongs to, as the start offset
      *  of the class's name (or of the class itself when it has none), in the
      *  same file. A method's name lives in the scope around its class, so this
@@ -274,7 +277,20 @@ export interface Results {
      * import, or no parameter at `argIndex`: gap 18's pass-through to the
      * enclosing targets, already expanded within the file and all inferred.
      */
-    deferredCallFeeds: { callee: Binding; argIndex: number; id: number; fallback: NonNullable<Use["feeds"]> }[];
+    deferredCallFeeds: {
+        callee: Binding; argIndex: number; id: number; fallback: NonNullable<Use["feeds"]>;
+        /** Gap 25: set for `C.m(x)` with `C` imported. `callee` is then the
+         *  import of the class, and the parameter is `m`'s, found once the
+         *  import links to the class. Absent for a plain imported call. */
+        member?: string;
+    }[];
+    /**
+     * Gap 25: the method name in `C.m(x)` with `C` an imported class. It is a
+     * use of `m` — which carries the call's result to wherever the call goes —
+     * but `m` lives in the class's file, so analyse.ts attaches it once the
+     * import links. `receiver` is the import of the class.
+     */
+    deferredMethodUses: { receiver: Binding; member: string; use: Use; inReturnStatement: boolean; fn: Binding | null }[];
 }
 
 /**

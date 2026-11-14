@@ -1,4 +1,4 @@
-import { collectVariables, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
+import { attachUse, collectVariables, paramAt, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
 import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
 import type { Binding, Graph, GraphEdge, Occurrence, Results, Use } from "./types";
@@ -365,6 +365,22 @@ function resolveExportedName(
 }
 
 /**
+ * Gap 25: the method `member` of the class an import linked to, for `C.m(x)`
+ * with `C` imported. Only the class's own method, and only when there is
+ * exactly one: an inherited one would need the superclass followed into yet
+ * another file, and two candidates (which overload signatures no longer
+ * produce) can't be told apart. Either way the call stays unresolved — a
+ * missing edge, never a wrong one.
+ */
+function methodOfLinkedClass(cls: Binding, member: string, treeResults: Record<string, Results>): Binding | undefined {
+  if (cls.kind !== "class") return undefined;
+  const candidates = (treeResults[cls.file]?.declarations ?? []).filter(
+    (d) => d.kind === "function" && d.methodOf === cls.start && d.name === member,
+  );
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+/**
  * Analyzes all source files in the given project directory, building a comprehensive
  * data flow graph of declarations, uses, and flow connections (feeds/returns/edges).
  *
@@ -589,10 +605,21 @@ export async function analyse(projectDir: string): Promise<{
       // pass below, because `use.feeds` holds copies rather than the placeholder.
       for (const d of fileResults.deferredCallFeeds) {
         if (d.callee !== binding) continue;
-        const realParam = realDec.params?.[d.argIndex];
+        // Gap 25: `C.m(x)` — the parameter is the class's method's, not the class's.
+        const target = d.member === undefined ? realDec : methodOfLinkedClass(realDec, d.member, treeResults);
+        const realParam = paramAt(target?.params, d.argIndex);
         if (!realParam) continue;
         // Set the key value pair HERE ("file.ts:-1": realParam (Binding))
         deferredFeedResolutions.set(nodeId(binding.file, d.id), realParam);
+      }
+
+      // Gap 25: the method name in `C.m(x)` is a use of `m`, and carries the
+      // call's result on to wherever the call goes. With no such method it is
+      // dropped, as the engine drops an unresolved method name.
+      for (const d of fileResults.deferredMethodUses) {
+        if (d.receiver !== binding) continue;
+        const method = methodOfLinkedClass(realDec, d.member, treeResults);
+        if (method) attachUse(method, d.use, d.inReturnStatement, d.fn);
       }
 
       realDec.uses.push(...binding.uses);

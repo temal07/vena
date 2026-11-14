@@ -1285,10 +1285,12 @@ test("review: an overload signature adds no binding and no uses", () => {
 });
 
 // The flag that marks the next function as a method must not outlive a member
-// whose value is a signature with no body.
+// whose value is a signature with no body. The function sits inside an array:
+// a field whose value *is* a function is a method since gap 25, so only a
+// leaked flag could make this one a method.
 test("review: a function after an overload signature is not a method", () => {
     const edges = feedsWithMarks(
-        `class A { run(p) { return p } go(a: string): void; x = function () { return this.run(z) } } class B { run(q) { return q } } const z = 1;`);
+        `class A { run(p) { return p } go(a: string): void; x = [function () { return this.run(z) }] } class B { run(q) { return q } } const z = 1;`);
     expect(edges).not.toContain("z -> p");
 });
 
@@ -1537,4 +1539,133 @@ test("gap 20: `new` on an imported class reaches its constructor in the other fi
         "p.ts": `export class P { constructor(px) {} }`,
         "main.ts": `import { P } from "./p"; const a = 1; const p = new P(a);`,
     })).toEqual(["P -> p", "a -> px"]);
+});
+
+// ==== Gap 25: class-field functions and static methods of imported classes ====
+
+// `post = (data) => …` is how a lot of real code writes methods (Outline's
+// ApiClient, MobX stores, React class components). It was declared as a data
+// field, so `this.post(x)` found no method called `post` and the argument
+// passed through, inferred, to whatever the call was assigned to.
+test("gap 25: this.m() reaches a class-field arrow function's parameter", () => {
+    const edges = feedsWithMarks(`class A { run = (p) => p; go(x) { const out = this.run(x); return out } }`);
+    expect(edges).toContain("x -> p");
+    expect(edges).not.toContain("~x -> out");
+});
+
+test("gap 25: a class-field arrow function's result flows to the call's target", () => {
+    expect(feedsWithMarks(`class A { run = (p) => { return p }; go(x) { const out = this.run(x); return out } }`))
+        .toContain("run -> out");
+});
+
+test("gap 25: C.m() reaches a static class-field arrow function", () => {
+    const edges = feedsWithMarks(`class C { static make = (p) => p } const z = 1; const out = C.make(z);`);
+    expect(edges).toContain("z -> p");
+    expect(edges).toContain("make -> out");
+});
+
+// A `function` in a field gets the instance as `this` when called as a method,
+// the same as a method written `run(p) {}`.
+test("gap 25: `this` inside a class-field function expression is the class", () => {
+    expect(feedsWithMarks(`class A { run = function (p) { return this.k(p) }; k(q) { return q } }`))
+        .toContain("p -> q");
+});
+
+// A field holding a value, not a function, stays a field.
+test("gap 25: a class field holding a value is still a field, not a method", () => {
+    const edges = feedsWithMarks(`class A { limit = 5; go(x) { const out = this.limit; return out } }`);
+    expect(edges).toContain("limit -> out");
+});
+
+// Outline's auth middleware: `ApiKey.findByToken(token)` with ApiKey imported.
+// Static methods resolved only on a class in the same file; an imported class
+// left the call unresolved, so the token never reached `input`.
+test("gap 25: a static method on an imported class reaches its parameter", async () => {
+    const edges = await crossFileEdges({
+        "key.ts": `export class ApiKey { static findByToken(input) { return input } }`,
+        "main.ts": `import { ApiKey } from "./key"; const token = "t"; const apiKey = ApiKey.findByToken(token);`,
+    });
+    expect(edges).toContain("token -> input");
+    expect(edges).toContain("findByToken -> apiKey");
+    expect(edges).not.toContain("token -> apiKey");
+});
+
+test("gap 25: a static class-field function on an imported class reaches its parameter", async () => {
+    expect(await crossFileEdges({
+        "key.ts": `export class ApiKey { static match = (text) => text }`,
+        "main.ts": `import { ApiKey } from "./key"; const token = "t"; const ok = ApiKey.match(token);`,
+    })).toContain("token -> text");
+});
+
+test("gap 25: a default-exported class's static method resolves across files", async () => {
+    expect(await crossFileEdges({
+        "key.ts": `export default class ApiKey { static findByToken(input) { return input } }`,
+        "main.ts": `import ApiKey from "./key"; const token = "t"; const apiKey = ApiKey.findByToken(token);`,
+    })).toContain("token -> input");
+});
+
+test("gap 25: arguments to an imported class's static method map by position", async () => {
+    expect(await crossFileEdges({
+        "u.ts": `export class U { static pair(a, b) { return a } }`,
+        "main.ts": `import { U } from "./u"; const x = 1; const y = 2; const out = U.pair(x, y);`,
+    })).toEqual(expect.arrayContaining(["x -> a", "y -> b"]));
+});
+
+// The imported class has no such method (or it is inherited from a class in a
+// third file): no parameter to feed, so the argument passes through, inferred,
+// exactly as it did before — a missing edge, never a wrong one.
+test("gap 25: an imported class without the method falls back to inferred pass-through", async () => {
+    const dir = await fixtureDir({
+        "key.ts": `export class ApiKey { static other(q) { return q } }`,
+        "main.ts": `import { ApiKey } from "./key"; const token = "t"; const apiKey = ApiKey.findByToken(token);`,
+    });
+    const { graph } = await analyse(dir);
+    const nameById = new Map(graph.nodes.map((n) => [n.id, n.name]));
+    const marked = graph.edges.map((e) => `${e.inferred ? "~" : ""}${nameById.get(e.source)} -> ${nameById.get(e.target)}`);
+    await rm(dir, { recursive: true, force: true });
+    expect(marked).toContain("~token -> apiKey");
+    expect(marked).not.toContain("token -> q");
+});
+
+// Hono's Context: `newResponse = (...args) => this.#newResponse(...args)` beside a
+// private `#newResponse(data)`. `#m` and `m` are different members, but a private
+// method's name was stored without its `#`, so once the field became a method
+// too the class had two `newResponse`s and `this.#newResponse(x)` resolved to
+// neither. Fields already kept the `#`; methods and their calls now do as well.
+test("gap 25: a private method and a public field function of the same name stay apart", () => {
+    const edges = feedsWithMarks(
+        `class C { #make(data) { return data } make = (args) => this.#make(args); go(x) { return this.make(x) } }`);
+    expect(edges).toContain("args -> data");
+    expect(edges).toContain("x -> args");
+});
+
+test("gap 25: this.#m() reaches the private method, not a public one of the same name", () => {
+    const edges = feedsWithMarks(`class C { #m(p) { return p } m(q) { return q } go(x) { return this.#m(x) } }`);
+    expect(edges).toContain("x -> p");
+    expect(edges).not.toContain("x -> q");
+});
+
+// Hono's `this.newResponse(null, status)` with `newResponse = (...args) => …`.
+// Arguments at or past a rest parameter's position all land in it; there was
+// no parameter at index 1, so `status` passed through, inferred.
+test("gap 25: arguments past a rest parameter land in it", () => {
+    const edges = feedsWithMarks(`function f(a, ...rest) { return rest } const x = 1; const y = 2; const z = 3; f(x, y, z);`);
+    expect(edges).toEqual(expect.arrayContaining(["x -> a", "y -> rest", "z -> rest"]));
+});
+
+test("gap 25: an argument to an imported function's rest parameter lands in it", async () => {
+    expect(await crossFileEdges({
+        "util.ts": `export function log(level, ...parts) { return parts }`,
+        "main.ts": `import { log } from "./util"; const a = 1; const b = 2; const c = 3; log(a, b, c);`,
+    })).toEqual(expect.arrayContaining(["a -> level", "b -> parts", "c -> parts"]));
+});
+
+// Outline's `ref: this.handleContentRef` passes a method, not its result. Reading
+// `this.m` without calling it is a use of the method, as reading `run` is a use
+// of a plain function — it was a use of the field while the field was one.
+test("gap 25: reading this.m without calling it is a use of the method", () => {
+    expect(feedsWithMarks(`class A { handle = (e) => e; go() { const props = { ref: this.handle }; return props } }`))
+        .toContain("handle -> props");
+    expect(feedsWithMarks(`class A { handle(e) { return e } go() { const cb = this.handle; return cb } }`))
+        .toContain("handle -> cb");
 });
