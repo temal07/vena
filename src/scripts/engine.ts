@@ -119,7 +119,14 @@ type CallSite = {
  * ours and missed. Neither set leaves it to the method name, so `xs.map()` on
  * an unknown receiver still counts as a built-in.
  */
-type MethodAnswer = { callee?: Binding; external: boolean; unresolved?: boolean };
+type MethodAnswer = {
+    callee?: Binding;
+    external: boolean;
+    unresolved?: boolean;
+    /** Gap 25: `C.m()` with `C` imported from this project. The method is in
+     *  another file, so it is left to analyse.ts, through this import. */
+    importReceiver?: Binding;
+};
 
 /**
  * One argument of a call. It was stamped with a placeholder feed whose start is
@@ -303,9 +310,13 @@ function resolveMethod(site: CallSite): MethodAnswer {
         }
         if (holder.kind === "import") {
             // `source` is an absolute path exactly when the import is in-project.
-            return isAbsolute(holder.source ?? "")
+            // Such a receiver may be a class whose `m` is in that file (gap 25),
+            // so the call is handed on rather than dropped. A namespace import's
+            // member is a function, not a method, and isn't resolved here.
+            if (!isAbsolute(holder.source ?? "")) return { external: true };
+            return holder.imported === "*"
                 ? { external: false, unresolved: true }
-                : { external: true };
+                : { external: false, unresolved: true, importReceiver: holder };
         }
         if (holder.kind === "class") {
             return { callee: methodOfClass(holder.start, methods), external: false };
@@ -419,7 +430,16 @@ function resolveFields(results: Results): Map<number, Feed[]> {
     }
     for (const read of fieldReads) {
         const field = fieldFor(read.cls, read.use.name);
-        if (field) attachUse(field, read.use, read.inReturnStatement, read.fn);
+        if (field) {
+            attachUse(field, read.use, read.inReturnStatement, read.fn);
+            continue;
+        }
+        // `this.m` read but not called — a method handed on, as `ref: this.m`
+        // or `const cb = this.m`: a use of the method, the way reading a plain
+        // function's name is (gap 25).
+        const named = methodBindings.filter((m) => m.binding.name === read.use.name).map((m) => m.binding);
+        const method = methodOfClass(read.cls, named);
+        if (method) attachUse(method, read.use, read.inReturnStatement, read.fn);
     }
     return answers;
 }
@@ -440,6 +460,18 @@ type Feed = NonNullable<Use["feeds"]>[number];
 
 /** A feed entry for `target`, flagged inferred only when it is, and carrying
  *  the call it enters when `target` is a per-call parameter copy. */
+/**
+ * The parameter an argument at `index` lands in: the one at that position, or
+ * a trailing `...rest`, which takes every argument from its position on.
+ */
+export function paramAt(params: Binding[] | undefined, index: number): Binding | undefined {
+    if (!params) return undefined;
+    const exact = params[index];
+    if (exact) return exact;
+    const last = params[params.length - 1];
+    return last?.rest && index >= params.length - 1 ? last : undefined;
+}
+
 function feedOf(target: { name: string; file: string; line: number; start: number; call?: number }, inferred: boolean): Feed {
     const fed: Feed = { name: target.name, file: target.file, line: target.line, start: target.start };
     if (inferred) fed.inferred = true;
@@ -510,7 +542,7 @@ function lookup(name: string, chain: Scope[]): Binding | undefined {
  * escapes through it. Shared by the immediate path and the deferred retry 
  * so a forward reference inside a `return` still stamps `returns`.
  */
-function attachUse(found: Binding, use: Use, wasInReturnStatement: boolean, fn: Binding | null): void {
+export function attachUse(found: Binding, use: Use, wasInReturnStatement: boolean, fn: Binding | null): void {
     if (wasInReturnStatement && fn) {
         if (!Array.isArray(fn.returns)) {
             fn.returns = [];
@@ -603,6 +635,7 @@ export function collectVariables(
         declarations: [], 
         lookups: { resolved: 0, unresolved: 0, external: 0 }, 
         deferredCallFeeds: [],
+        deferredMethodUses: [],
         exports: new Map(),
         reExports: [],
     };
@@ -668,8 +701,17 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
     const answers = new Map<number, Feed[]>(fieldAnswers);
     const deferred: { entry: Results["deferredCallFeeds"][number]; fallback: Binding[] }[] = [];
     for (const call of pendingCalls) {
-        const { callee } = resolveSite(call.site);
+        const { callee, importReceiver } = resolveSite(call.site);
         const name = call.site.name;
+        // Gap 25: `C.m(x)` with `C` imported. Same hand-off as an imported
+        // function, keyed by the class's import and the method's name.
+        if (importReceiver) {
+            const entry = { callee: importReceiver, member: name, argIndex: call.argIndex, id: call.id, fallback: [] };
+            results.deferredCallFeeds.push(entry);
+            deferred.push({ entry, fallback: call.fallback });
+            trace("resolve", `call ${importReceiver.name}.${name}(arg ${call.argIndex}) -> imported class, resolved across files later`);
+            continue;
+        }
         // The callee is imported — found late or not, its parameters live in
         // another file. Leave the placeholder in place and queue it for gap 16's
         // resolution in analyse.ts, with the gap 18 pass-through to use if that
@@ -682,7 +724,7 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
             trace("resolve", `call ${name}(arg ${call.argIndex}) -> import, resolved across files later`);
             continue;
         }
-        const param = callee?.params?.[call.argIndex];
+        const param = paramAt(callee?.params, call.argIndex);
         answers.set(call.id, param
             ? [{ ...feedOf(param, false), call: call.site.start }]
             : call.fallback.map((target) => feedOf(target, true)));
@@ -704,9 +746,16 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
     // resolved to — and of nothing at all when it didn't. Attached before the
     // rewrite below, since its feeds can hold placeholders of their own.
     for (const pending of pendingCallees) {
-        const { callee, external, unresolved } = resolveSite(pending.site);
+        const { callee, external, unresolved, importReceiver } = resolveSite(pending.site);
         if (callee) {
             attachUse(callee, pending.use, pending.inReturnStatement, pending.fn);
+            results.lookups.resolved++;
+        } else if (importReceiver) {
+            // Gap 25: attached in analyse.ts once the import finds the class.
+            results.deferredMethodUses.push({
+                receiver: importReceiver, member: pending.site.name, use: pending.use,
+                inReturnStatement: pending.inReturnStatement, fn: pending.fn,
+            });
             results.lookups.resolved++;
         } else if (!unresolved && (external || KNOWN_GLOBALS.has(pending.site.name))) {
             results.lookups.external++;
@@ -726,21 +775,25 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
         entry.fallback = fallback.map((target) => feedOf(target, true)).flatMap(expand);
     }
 
-    for (const declaration of results.declarations) {
-        for (const use of declaration.uses) {
-            if (!use.feeds?.some((fed) => fed.start < 0)) continue;
-            // One entry per target. Two routes to the same target are one feed,
-            // and it is proven if either route was.
-            const byTarget = new Map<string, Feed>();
-            for (const fed of use.feeds.flatMap(expand)) {
-                const key = `${fed.file}:${fed.start}`;
-                const seen = byTarget.get(key);
-                if (!seen) byTarget.set(key, fed);
-                else if (seen.inferred && !fed.inferred) byTarget.set(key, fed);
-            }
-            if (byTarget.size > 0) use.feeds = [...byTarget.values()];
-            else delete use.feeds;      // fell back to nothing: no target, as before
+    // Gap 25's deferred method uses belong to no declaration in this file yet,
+    // but their feeds can hold this file's placeholders (`f(C.m(x))`) too.
+    const uses = [
+        ...results.declarations.flatMap((declaration) => declaration.uses),
+        ...results.deferredMethodUses.map((deferredUse) => deferredUse.use),
+    ];
+    for (const use of uses) {
+        if (!use.feeds?.some((fed) => fed.start < 0)) continue;
+        // One entry per target. Two routes to the same target are one feed,
+        // and it is proven if either route was.
+        const byTarget = new Map<string, Feed>();
+        for (const fed of use.feeds.flatMap(expand)) {
+            const key = `${fed.file}:${fed.start}`;
+            const seen = byTarget.get(key);
+            if (!seen) byTarget.set(key, fed);
+            else if (seen.inferred && !fed.inferred) byTarget.set(key, fed);
         }
+        if (byTarget.size > 0) use.feeds = [...byTarget.values()];
+        else delete use.feeds;      // fell back to nothing: no target, as before
     }
 }
 
@@ -1094,6 +1147,13 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
         for (const param of node.params) {
             collectPatternNames(param, paramDeclarations, "param", "N/A");
         }
+        // `...rest` takes every argument from its position on (gap 25).
+        const restNode = node.params[node.params.length - 1];
+        if (restNode?.type === "RestElement" && restNode.argument.type === "Identifier") {
+            const restStart = restNode.argument.range[0];
+            const restParam = paramDeclarations.find((p) => p.start === restStart);
+            if (restParam) restParam.rest = true;
+        }
         
         // constructor(private x) — gap 20. The parameter is an ordinary one,
         // and also declares field `x` and feeds it. The field's node is the
@@ -1181,8 +1241,12 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             // C's binding carries its constructor's parameters.
             calleeName = node.callee.name;
         } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && !node.callee.computed) {
-            // Method (dotted) call ==> the name is at node.callee.property.name
-            calleeName = node.callee.property.name;
+            // Method (dotted) call ==> the name is at node.callee.property.name.
+            // `this.#m()` keeps its `#`: a private `#m` and a public `m` are
+            // different members, named the way fieldNameOf names fields (gap 25).
+            calleeName = node.callee.property.type === "PrivateIdentifier"
+                ? `#${node.callee.property.name}`
+                : node.callee.property.name;
         } else if (node.callee.type === "Super") {
             const cls = classStack[classStack.length - 1];
             const parent = cls === undefined ? undefined : classSupers.get(cls);
@@ -1309,6 +1373,35 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
         if (node.computed) walkVariables(node.key, results, stack);
         const cls = classStack[classStack.length - 1];
         const name = node.computed ? undefined : fieldNameOf(node.key);
+
+        // class R { run = (p) => p } — gap 25. A field holding a function is
+        // called like a method (`this.run(x)`, `R.run(x)` when static), so it is
+        // declared as one: the same binding MethodDefinition makes, with the
+        // function's parameters and returns on it. As a data field the call
+        // found no method of that name and its arguments passed through,
+        // inferred. An arrow keeps the class's `this`; a `function` gets it as
+        // a method would.
+        const value = node.value;
+        if (
+            name !== undefined && cls !== undefined &&
+            (value?.type === "ArrowFunctionExpression" || value?.type === "FunctionExpression")
+        ) {
+            const methodBinding = makeBinding(node.key, "declaration", "function");
+            methodBinding.name = name;           // `#run` keeps its `#`, as a field's does
+            methodBinding.methodOf = cls;
+            results.declarations.push(methodBinding);
+            methodBindings.push({ binding: methodBinding, scope: stack[stack.length - 1]! });
+            if (value.type === "FunctionExpression") nextFunctionIsMethod = true;
+            const previous = currentFeedTargets;
+            const previousInferred = currentFeedsInferred;
+            currentFeedTargets = [methodBinding];
+            currentFeedsInferred = false;
+            walkVariables(value, results, stack);
+            currentFeedTargets = previous;
+            currentFeedsInferred = previousInferred;
+            return;
+        }
+
         if (node.static || name === undefined || cls === undefined) {
             if (node.value) walkVariables(node.value, results, stack);
             return;
@@ -1363,6 +1456,8 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
         }
 
         const methodBinding = makeBinding(node.key, "declaration", "function");
+        // `#m() {}` is named `#m`: a different member from a public `m` (gap 25).
+        if (node.key.type === "PrivateIdentifier") methodBinding.name = `#${node.key.name}`;
         // Which class it belongs to — this is what gap 1's resolution reads.
         methodBinding.methodOf = classStack[classStack.length - 1];
         // Straight into the results, not into a scope: see `methodBindings`.
