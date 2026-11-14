@@ -705,6 +705,9 @@ export async function analyse(projectDir: string): Promise<{
         // the fed declaration may have been filtered out (e.g. an import);
         // only keep edges where both ends are real graph nodes.
         if (!nodeIds.has(target)) continue;
+        // A field feeding itself — `clone.x = this.x` between two instances of
+        // one class — says nothing a trace could use (gap 20).
+        if (target === node.id && node.kind === "field") continue;
 
         const key = `${node.id}->${target}`;
         let edge = edgesByKey.get(key);

@@ -1716,3 +1716,89 @@ test("gap 20: a write through an undeclared, unwritten field invents no field", 
 test("gap 20: a storing call on a missing field still passes through, inferred", () => {
     expect(feedsWithMarks(`class T { go(v) { const n = this.unknown.push(v); return n } }`)).toContain("~v -> n");
 });
+
+// Typed receivers: `obj.x` and `obj.m()` resolve on the class `obj` holds, when
+// the code says which class that is — `new C()`, or a type annotation naming a
+// class. Anything else (an interface, a type alias, no annotation) stays
+// unresolved, as every receiver but `this` was before.
+test("gap 20: a field read through an annotated parameter reaches the field", () => {
+    expect(feedsWithMarks(`class Share { id: string } function f(share: Share) { const x = share.id; return x }`))
+        .toContain("id -> x");
+});
+
+test("gap 20: a field read through a variable holding `new C()` reaches the field", () => {
+    expect(feedsWithMarks(`class C { v = 1 } const c = new C(); const out = c.v;`)).toContain("v -> out");
+});
+
+test("gap 20: a write to an annotated receiver's field feeds the field", () => {
+    expect(feedsWithMarks(`class Ctx { error: Error | undefined } function compose(context: Ctx, err) { context.error = err }`))
+        .toContain("err -> error");
+});
+
+test("gap 20: a method call on an annotated receiver picks that class's method", () => {
+    const edges = feedsWithMarks(
+        `class A { run(p) { return p } } class B { run(q) { return q } } function f(a: A, x) { return a.run(x) }`);
+    expect(edges).toContain("x -> p");
+    expect(edges).not.toContain("x -> q");
+});
+
+test("gap 20: `T | undefined` and a non-null receiver still name the class", () => {
+    const edges = feedsWithMarks(
+        `class A { run(p) { return p } } class B { run(q) { return q } } function f(a: A | undefined, x) { return a!.run(x) }`);
+    expect(edges).toContain("x -> p");
+});
+
+// Hono's Context: `get req(): HonoRequest` over `#req: HonoRequest | undefined`.
+test("gap 20: a receiver typed by a field's or a getter's annotation resolves", () => {
+    const viaField = feedsWithMarks(
+        `class Req { add(d) { return d } } class Other { add(e) { return e } } class Ctx { r: Req; go(x) { this.r.add(x) } }`);
+    expect(viaField).toContain("x -> d");
+    expect(viaField).not.toContain("x -> e");
+    const viaGetter = feedsWithMarks(
+        `class Req { add(d) { return d } } class Other { add(e) { return e } } class Ctx { #req: Req | undefined; get req(): Req { return this.#req! } go(x) { this.req.add(x) } }`);
+    expect(viaGetter).toContain("x -> d");
+    expect(viaGetter).not.toContain("x -> e");
+});
+
+test("gap 20: a field of a field's class resolves through the chain", () => {
+    expect(feedsWithMarks(`class Inner { v = 1 } class Outer { inner = new Inner(); go() { const out = this.inner.v; return out } }`))
+        .toContain("v -> out");
+});
+
+// Only a class tells which members exist. An interface or alias names none, so
+// two candidate methods leave the call unresolved, as before.
+test("gap 20: an interface-typed receiver resolves nothing", () => {
+    const edges = feedsWithMarks(
+        `interface I { run(p): any } class A { run(p) { return p } } class B { run(q) { return q } } function f(i: I, x) { return i.run(x) }`);
+    expect(edges).not.toContain("x -> p");
+    expect(edges).not.toContain("x -> q");
+});
+
+// A typed receiver's field that the class neither declares nor writes is not
+// invented — the same rule as `this.x`.
+test("gap 20: a write to an undeclared field of a typed receiver invents nothing", () => {
+    const edges = feedsWithMarks(`class C { a = 1 } function f(c: C, v) { c.missing = v }`);
+    expect(edges.filter((e) => e.includes("missing"))).toEqual([]);
+});
+
+// Hono's trie router: `const child = (curNode.#children[key] ||= new Node())`.
+// The write feeds the field, and the assignment's value still goes where the
+// expression around it goes — gap 5's rule, kept for writes into fields.
+test("gap 20: a write into a field still feeds the expression's own target", () => {
+    const viaTyped = feedsWithMarks(
+        `class Node { #children = {}; go(curNode: Node, key) { const child = (curNode.#children[key] ||= new Node()); return child } }`);
+    expect(viaTyped).toEqual(expect.arrayContaining(["Node -> #children", "Node -> child"]));
+    const viaThis = feedsWithMarks(`class R { #data = {}; put(k, v) { const out = (this.#data[k] = v); return out } }`);
+    expect(viaThis).toEqual(expect.arrayContaining(["v -> #data", "v -> out"]));
+});
+
+// `clone.errorHandler = this.errorHandler` with `clone` a `new Hono()`: the
+// same field on both sides. A field feeding itself says nothing.
+test("gap 20: copying a field between instances of one class draws no self-edge", async () => {
+    const dir = await fixtureDir({
+        "a.ts": `class H { handler = 1; copy() { const clone = new H(); clone.handler = this.handler; return clone } }`,
+    });
+    const { graph } = await analyse(dir);
+    await rm(dir, { recursive: true, force: true });
+    expect(graph.edges.filter((e) => e.source === e.target)).toEqual([]);
+});

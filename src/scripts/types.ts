@@ -87,6 +87,11 @@ export interface Binding {
     /** On a parameter only: it is `...rest`, so every argument from its
      *  position on lands in it (gap 25). */
     rest?: boolean;
+    /** Gap 20: the class this declaration holds, by name, when the code says:
+     *  `= new C()`, or an annotation naming one (`x: C`, `x: C | undefined`).
+     *  On a getter, its return type's. Resolved to a class only when used as a
+     *  receiver — the name may be an interface or alias, which names none. */
+    typeName?: string;
     /** For methods only: the class the method belongs to, as the start offset
      *  of the class's name (or of the class itself when it has none), in the
      *  same file. A method's name lives in the scope around its class, so this
