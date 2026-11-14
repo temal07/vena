@@ -233,6 +233,38 @@ export function resolveTarget(graph: Graph, address: string): GraphNode[] {
     return graph.nodes.filter((node) => node.name === rest && fileMatches(graph, node, filePart));
 }
 
+/** `fileMatches` for a path rather than a node. */
+function pathMatches(graph: Graph, file: string, spec: string): boolean {
+    if (file === spec) return true;
+    const rel = relative(graph.root, file);
+    return rel === spec || rel.endsWith(`/${spec}`);
+}
+
+/**
+ * For a `file:line` that declares nothing — `id: share.id,` inside a call,
+ * `user,` inside an object — what the line does instead. Agents point at the
+ * line where something happens, so this is what they ask about most.
+ *
+ *   through — every edge with an occurrence on that line: the flow that
+ *             passes through it. Forward starts from their targets, backward
+ *             from their sources.
+ *   used    — when nothing flows through: the declarations the line reads,
+ *             each traceable from where it was declared.
+ *
+ * Undefined when the address isn't `file:line`, or the line reads nothing.
+ */
+export function resolveLine(graph: Graph, address: string): { through: GraphEdge[]; used: GraphNode[] } | undefined {
+    const colon = address.lastIndexOf(":");
+    if (colon === -1 || !/^\d+$/.test(address.slice(colon + 1))) return undefined;
+    const filePart = address.slice(0, colon);
+    const line = Number(address.slice(colon + 1));
+    const onLine = (o: { file: string; line: number }) => o.line === line && pathMatches(graph, o.file, filePart);
+
+    const through = graph.edges.filter((edge) => edge.occurrences.some(onLine));
+    const used = through.length > 0 ? [] : graph.nodes.filter((node) => node.uses.some(onLine));
+    return through.length > 0 || used.length > 0 ? { through, used } : undefined;
+}
+
 /* ---------------------------------------------------------------- traversal */
 
 export type TraverseOptions = {
@@ -565,10 +597,46 @@ async function main(): Promise<void> {
     }
 
     const starts = resolveTarget(graph, target);
+    const index = indexGraph(graph);
+    const options = {
+        direction: args.direction,
+        maxDepth: args.maxDepth,
+        maxNodes: args.maxNodes,
+        strict: args.strict,
+    };
 
     if (starts.length === 0) {
-        console.log(`vena-trace: nothing matching ${target} in ${graphPath}`);
-        process.exit(1);
+        // Nothing is declared on that line: trace what the line does instead.
+        const line = resolveLine(graph, target);
+        if (!line) {
+            console.log(`vena-trace: nothing matching ${target} in ${graphPath}`);
+            process.exit(1);
+        }
+        const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+        const backward = args.direction === "backward";
+        let from: GraphNode[];
+        if (line.through.length > 0) {
+            const through = args.strict ? line.through.filter((edge) => !edge.inferred) : line.through;
+            console.log(`vena-trace: nothing is declared on ${target}; it carries ${through.length} flow(s):`);
+            for (const edge of through) {
+                const source = byId.get(edge.source)!;
+                const dest = byId.get(edge.target)!;
+                console.log(`  ${source.name} (${where(graph, source)}) -> ${dest.name} (${where(graph, dest)})${edge.inferred ? " ~inferred" : ""}`);
+            }
+            // Forward from where the line sends values; backward from what it reads.
+            from = [...new Map(through.map((edge) => {
+                const node = byId.get(backward ? edge.source : edge.target)!;
+                return [node.id, node] as const;
+            })).values()];
+        } else {
+            console.log(`vena-trace: nothing is declared on ${target} and nothing flows through it; tracing the values it reads:`);
+            from = line.used;
+        }
+        for (const start of from) {
+            console.log("");
+            for (const text of formatTrace(graph, traverse(graph, index, start, options))) console.log(text);
+        }
+        return;
     }
 
     if (starts.length > 1) {
@@ -580,13 +648,7 @@ async function main(): Promise<void> {
         console.log("");
     }
 
-    const index = indexGraph(graph);
-    const result = traverse(graph, index, starts[0]!, {
-        direction: args.direction,
-        maxDepth: args.maxDepth,
-        maxNodes: args.maxNodes,
-        strict: args.strict,
-    });
+    const result = traverse(graph, index, starts[0]!, options);
 
     for (const line of formatTrace(graph, result)) console.log(line);
 }

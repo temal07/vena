@@ -5,6 +5,7 @@ import { analyse } from '../scripts/analyse';
 import {
     parseArgs,
     resolveTarget,
+    resolveLine,
     indexGraph,
     traverse,
     where,
@@ -561,4 +562,66 @@ test("fields: backward from a method's result reaches only the argument it retur
     const sources = await reach(POINT, "m.ts:out", "backward");
     expect(sources).toContain("a@5");
     expect(sources).not.toContain("b@6");
+});
+
+
+/* ------------------------------------------- a line that declares nothing */
+
+// Agents point at the line where something happens — `id: share.id,` inside a
+// call — not at the line declaring the value. Such a line has no node of its
+// own, so `file:line` found nothing. resolveLine answers it from the edges
+// that pass through the line, or failing that the values the line reads.
+async function graphOf(files: Record<string, string>): Promise<{ graph: Graph; done: () => Promise<void> }> {
+    const dir = `${tmpdir()}/vena-line-${crypto.randomUUID()}`;
+    for (const [name, text] of Object.entries(files)) await Bun.write(`${dir}/${name}`, text);
+    const { graph } = await analyse(dir);
+    return { graph, done: () => rm(dir, { recursive: true, force: true }) };
+}
+
+test("resolveLine: a line with flow through it gives that flow's edges", async () => {
+    const { graph, done } = await graphOf({
+        "a.ts": [
+            "function load(id) {",     // 1
+            "  return id",             // 2
+            "}",                       // 3
+            "function f(share) {",     // 4
+            "  const r = load(",       // 5
+            "    share.id,",           // 6
+            "  )",                     // 7
+            "  return r",              // 8
+            "}",                       // 9
+        ].join("\n"),
+    });
+    expect(resolveTarget(graph, "a.ts:6")).toEqual([]);
+    const answer = resolveLine(graph, "a.ts:6")!;
+    const names = answer.through.map((e) => {
+        const byId = new Map(graph.nodes.map((n) => [n.id, n.name]));
+        return `${byId.get(e.source)} -> ${byId.get(e.target)}`;
+    });
+    expect(names).toEqual(["share -> id"]);
+    await done();
+});
+
+test("resolveLine: a line with no flow through it gives the values it reads", async () => {
+    const { graph, done } = await graphOf({
+        "a.ts": [
+            "function g(ctx) {",       // 1
+            "  const user = 1",        // 2
+            "  ctx.auth = {",          // 3
+            "    user,",               // 4
+            "  }",                     // 5
+            "}",                       // 6
+        ].join("\n"),
+    });
+    const answer = resolveLine(graph, "a.ts:4")!;
+    expect(answer.through).toEqual([]);
+    expect(answer.used.map((n) => `${n.name}@${n.line}`)).toEqual(["user@2"]);
+    await done();
+});
+
+test("resolveLine: an address that isn't file:line, or a line that reads nothing, gives nothing", async () => {
+    const { graph, done } = await graphOf({ "a.ts": "const a = 1\n\nconst b = 2\n" });
+    expect(resolveLine(graph, "a")).toBeUndefined();
+    expect(resolveLine(graph, "a.ts:2")).toBeUndefined();
+    await done();
 });
