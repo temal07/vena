@@ -87,6 +87,14 @@ export interface Binding {
     /** On a parameter only: it is `...rest`, so every argument from its
      *  position on lands in it (gap 25). */
     rest?: boolean;
+    /** Gap 20: the class this declaration holds, by name, when the code says:
+     *  `= new C()`, or an annotation naming one (`x: C`, `x: C | undefined`).
+     *  On a getter, its return type's. Resolved to a class only when used as a
+     *  receiver — the name may be an interface or alias, which names none. */
+    typeName?: string;
+    /** For `kind: "class"` only: the name its `extends` gives, when that is a
+     *  plain name — followed across files for inherited members (gap 20). */
+    superName?: string;
     /** For methods only: the class the method belongs to, as the start offset
      *  of the class's name (or of the class itself when it has none), in the
      *  same file. A method's name lives in the scope around its class, so this
@@ -204,6 +212,15 @@ export type Scope = {
  * language guarantees there is nothing there to find. The chain has to be
  * recorded here so `analyse` can walk to the module that really declares it.
  */
+/**
+ * Gap 20: a receiver whose class is in another file. `typeImport`: the code
+ * annotates with an imported class (`share: Share`) — the value is an instance
+ * of what `imp` links to. `valueImport`: the receiver is the imported value
+ * itself (`env`), whose own declaration says what it holds. `path` is the
+ * fields or getters read after it (`c.r` is `Ctx`'s import, path `["r"]`).
+ */
+export type ForeignReceiver = { kind: "typeImport" | "valueImport"; imp: Binding; path: string[] };
+
 export interface ReExport {
     /** The name this module publishes. `undefined` for a bare `export * from`,
      *  which republishes the source's names unchanged and so names nothing. */
@@ -283,6 +300,8 @@ export interface Results {
          *  import of the class, and the parameter is `m`'s, found once the
          *  import links to the class. Absent for a plain imported call. */
         member?: string;
+        /** Gap 20: `o.m(x)` with `o`'s class reached through this foreign receiver. */
+        receiver?: ForeignReceiver;
     }[];
     /**
      * Gap 25: the method name in `C.m(x)` with `C` an imported class. It is a
@@ -290,7 +309,24 @@ export interface Results {
      * but `m` lives in the class's file, so analyse.ts attaches it once the
      * import links. `receiver` is the import of the class.
      */
-    deferredMethodUses: { receiver: Binding; member: string; use: Use; inReturnStatement: boolean; fn: Binding | null }[];
+    deferredMethodUses: {
+        receiver: Binding; member: string; use: Use; inReturnStatement: boolean; fn: Binding | null;
+        /** Gap 20: set when the receiver's class is reached through a foreign
+         *  receiver rather than being the imported class itself. */
+        receiverRef?: ForeignReceiver;
+    }[];
+    /** Gap 20: `o.x` read with `o`'s class in another file. */
+    deferredMemberReads: { receiver: ForeignReceiver; member: string; use: Use; inReturnStatement: boolean; fn: Binding | null }[];
+    /**
+     * Gap 20: `o.x = v` (or `o[k] = v` through a field) with `o`'s class in
+     * another file. `id` is the placeholder `v` was stamped with; `member` is
+     * absent for an indexed write. `around` is where the assignment's value
+     * goes besides — the enclosing targets, already expanded within the file.
+     */
+    deferredMemberWrites: { receiver: ForeignReceiver; member?: string; file: string; id: number; around: NonNullable<Use["feeds"]> }[];
+    /** Gap 20: the file's top-level names — classes, imports, variables — so
+     *  a type name read in this file can be found from another. */
+    topLevel: Map<string, Binding>;
 }
 
 /**

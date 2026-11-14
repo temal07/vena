@@ -1,4 +1,4 @@
-import type { Binding, Kind, Scope, Results, ReExport, Use } from "./types";
+import type { Binding, Kind, Scope, Results, ReExport, Use, ForeignReceiver } from "./types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { resolve, dirname, isAbsolute } from "path";
 import { BUILTIN_METHODS, KNOWN_GLOBALS } from "./globals";
@@ -99,7 +99,7 @@ let pendingUses: PendingUse[] = [];
  * One `CallSite` per call, shared by its arguments and its callee use so they
  * all agree on the answer: `resolved` memoises it.
  */
-type Receiver = { kind: "this" } | { kind: "name"; name: string } | { kind: "other" };
+type Receiver = { kind: "this" } | { kind: "name"; name: string } | { kind: "other"; node: TSESTree.Node };
 
 type CallSite = {
     /** Start offset of the call expression. */
@@ -126,6 +126,8 @@ type MethodAnswer = {
     /** Gap 25: `C.m()` with `C` imported from this project. The method is in
      *  another file, so it is left to analyse.ts, through this import. */
     importReceiver?: Binding;
+    /** Gap 20: `o.m()` with `o`'s class in another file, reached this way. */
+    foreignReceiver?: ForeignReceiver;
 };
 
 /**
@@ -142,6 +144,9 @@ type PendingCall = {
     argIndex: number;
     id: number;
     fallback: Binding[];
+    /** Gap 20: for `this.x.push(arg)`, a write through field `x` — where the
+     *  argument goes when the call reaches no parameter. */
+    storeTarget?: Binding;
 };
 
 let pendingCalls: PendingCall[] = [];
@@ -216,6 +221,33 @@ let fieldWrites: FieldWrite[] = [];
 /** A read of `this.x`, attached to the field once it is known. */
 type FieldRead = { cls: number; use: Use; inReturnStatement: boolean; fn: Binding | null };
 let fieldReads: FieldRead[] = [];
+/**
+ * A write *through* `this.x` — `this.x.push(v)`, `this.x[k] = v`,
+ * `(this.x ??= {})[k] = v` — changes what the field holds, so `v` feeds the
+ * field. Unlike `this.x = v` it never declares one: `this.x` may be a getter,
+ * or a field of a class in another file. With no field, the placeholder falls
+ * back to the enclosing targets, as the write did before.
+ */
+type FieldThroughWrite = {
+    cls: number; name: string; id: number; fallback: Binding[]; fallbackInferred: boolean;
+    /** An assignment's value also goes where the expression around it goes
+     *  (`const a = (this.x[k] = v)`); a storing call's result does not. */
+    keepFallback: boolean;
+};
+let fieldThroughWrites: FieldThroughWrite[] = [];
+/** `o.x` with `o` not `this` — a field of whichever class `o` turns out to hold. */
+type MemberRead = { object: TSESTree.Node; name: string; use: Use; chain: Scope[]; thisClass: number | null; inReturnStatement: boolean; fn: Binding | null };
+let memberReads: MemberRead[] = [];
+/** `o.x = v` or `o.x[k] = v` with `o` not `this`: the target waits for `o`'s class. */
+type MemberWrite = { left: TSESTree.MemberExpression; chain: Scope[]; thisClass: number | null; id: number; fallback: Binding[]; fallbackInferred: boolean };
+let memberWrites: MemberWrite[] = [];
+/** Gap 20: member writes whose receiver's class is in another file. Their
+ *  enclosing targets are expanded once the file's placeholders are answered. */
+let pendingForeignWrites: { receiver: ForeignReceiver; member?: string; id: number; fallback: Binding[]; fallbackInferred: boolean }[] = [];
+/** The file's outermost scope, where class names and imports live. */
+let fileScope: Scope | null = null;
+/** Every field node of the file, keyed `${class}:${name}` — filled by resolveFields. */
+let resolvedFields = new Map<string, Binding>();
 
 /**
  * A shallow copy of the scope stack, shared between every note filed while the
@@ -245,7 +277,7 @@ function placeholder(name: string, call?: number): Binding {
 function receiverOf(object: TSESTree.Node): Receiver {
     if (object.type === "ThisExpression") return { kind: "this" };
     if (object.type === "Identifier") return { kind: "name", name: object.name };
-    return { kind: "other" };
+    return { kind: "other", node: object };
 }
 
 /** Every method called `name` visible from `chain` — all of them, not the
@@ -301,6 +333,23 @@ function resolveMethod(site: CallSite): MethodAnswer {
     if (receiver.kind === "this" && site.thisClass !== null) {
         return { callee: methodOfClass(site.thisClass, methods), external: false };
     }
+    // Gap 20: a receiver whose class the code names — `a: A`, `new A()`,
+    // `this.req` with `get req(): Req` — calls that class's method or none.
+    const typed = receiver.kind === "this" ? undefined : classOfExpr(
+        receiver.kind === "name" ? { type: "Identifier", name: receiver.name } as TSESTree.Identifier : receiver.node,
+        site.chain, site.thisClass);
+    if (typed !== undefined) return { callee: methodOfClass(typed, methods), external: false };
+    // Its class is in another file. An imported class or instance named
+    // directly (`C.m()`, `env.m()`) is gap 25's case, below.
+    if (receiver.kind !== "this") {
+        const foreign = foreignOf(
+            receiver.kind === "name" ? { type: "Identifier", name: receiver.name } as TSESTree.Identifier : receiver.node,
+            site.chain, site.thisClass);
+        if (foreign && !(foreign.kind === "valueImport" && foreign.path.length === 0)) {
+            return { external: false, unresolved: true, foreignReceiver: foreign };
+        }
+    }
+
     if (receiver.kind === "name") {
         const holder = lookup(receiver.name, site.chain);
         if (!holder) {
@@ -361,6 +410,54 @@ function fieldNameOf(key: TSESTree.Node): string | undefined {
     return undefined;
 }
 
+/**
+ * The class a type names, by name: `C`, `C<T>`, or a union of one class with
+ * `null`/`undefined`. Anything else — `A | B`, `ns.C`, an inline type — names
+ * no single class. Whether `C` is a class at all is decided at use.
+ */
+function typeNameOf(type: TSESTree.Node | undefined | null): string | undefined {
+    if (!type) return undefined;
+    if (type.type === "TSTypeAnnotation") return typeNameOf(type.typeAnnotation);
+    if (type.type === "TSTypeReference") return type.typeName.type === "Identifier" ? type.typeName.name : undefined;
+    if (type.type === "TSUnionType") {
+        const rest = type.types.filter((t) => t.type !== "TSNullKeyword" && t.type !== "TSUndefinedKeyword");
+        return rest.length === 1 ? typeNameOf(rest[0]) : undefined;
+    }
+    return undefined;
+}
+
+/** The class `new C(...)` makes, by name. */
+function newedClassOf(expr: TSESTree.Node | null | undefined): string | undefined {
+    if (expr?.type === "NewExpression" && expr.callee.type === "Identifier") return expr.callee.name;
+    return undefined;
+}
+
+/** Methods that put their arguments into the object they're called on. */
+const STORING_METHODS = new Set(["push", "unshift", "add", "set"]);
+
+/**
+ * The field `expr` names, when it is `this.x` — seen through `this.x!` and
+ * through a logical assignment `(this.x ??= {})`, whose value is the field's.
+ */
+function thisFieldOf(expr: TSESTree.Node): string | undefined {
+    if (expr.type === "TSNonNullExpression") return thisFieldOf(expr.expression);
+    if (expr.type === "AssignmentExpression" && ["??=", "||=", "&&="].includes(expr.operator)) {
+        return thisFieldOf(expr.left);
+    }
+    if (expr.type === "MemberExpression" && expr.object.type === "ThisExpression" && !expr.computed && thisClass !== null) {
+        return fieldNameOf(expr.property);
+    }
+    return undefined;
+}
+
+/** A placeholder target for a write through field `name`, resolved in resolveFields. */
+function throughWriteTarget(name: string, fallback: Binding[], fallbackInferred: boolean, keepFallback: boolean): Binding {
+    const target = placeholder(name);
+    target.kind = "field";
+    fieldThroughWrites.push({ cls: thisClass!, name, id: target.start, fallback, fallbackInferred, keepFallback });
+    return target;
+}
+
 function noteFieldName(cls: number, name: string): void {
     let names = fieldNames.get(cls);
     if (!names) fieldNames.set(cls, names = new Set());
@@ -398,6 +495,95 @@ function fieldOwner(cls: number, name: string): number | undefined {
     return declared ?? written;
 }
 
+/** The field `name` of class `cls` (or the class it inherits it from), if any. */
+function existingField(cls: number, name: string): Binding | undefined {
+    const owner = fieldOwner(cls, name);
+    return owner === undefined ? undefined : resolvedFields.get(`${owner}:${name}`);
+}
+
+/** Class `cls`'s getter `name`, which says what it returns (see `typeName`). */
+function getterOf(cls: number, name: string): Binding | undefined {
+    const getters = methodBindings.filter((m) => m.binding.name === name && m.binding.typeName !== undefined);
+    return methodOfClass(cls, getters.map((m) => m.binding));
+}
+
+/** What a receiver holds: a class in this file, or one in another (gap 20). */
+type ReceiverRef = { cls: number } | { foreign: ForeignReceiver };
+
+/** An import of this project's code that can name a class or hold an instance. */
+function importsOurs(binding: Binding): boolean {
+    return binding.kind === "import" && isAbsolute(binding.source ?? "") && binding.imported !== "*";
+}
+
+/** What a type name names: a class of this file, an imported one (decided once
+ *  the import links), or — for an interface, an alias, nothing — no class. */
+function refOfTypeName(name: string): ReceiverRef | undefined {
+    const found = fileScope ? lookup(name, [fileScope]) : undefined;
+    if (found?.kind === "class") return { cls: found.start };
+    if (found && importsOurs(found)) return { foreign: { kind: "typeImport", imp: found, path: [] } };
+    return undefined;
+}
+
+/**
+ * Gap 20: what the value of `expr` is an instance of, when the code says —
+ * `this`, a name whose declaration says (see `typeName`), an imported value,
+ * or a field or getter of such a value. Undefined whenever it can't be sure:
+ * a missing edge, never one onto an unrelated class's member of the same name.
+ */
+function refOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null): ReceiverRef | undefined {
+    switch (expr.type) {
+        case "ThisExpression":
+            return thisCls === null ? undefined : { cls: thisCls };
+        case "TSNonNullExpression":
+        case "ChainExpression":
+            return refOfExpr(expr.expression, chain, thisCls);
+        case "Identifier": {
+            const found = lookup(expr.name, chain);
+            if (!found) return undefined;
+            if (importsOurs(found)) return { foreign: { kind: "valueImport", imp: found, path: [] } };
+            return found.typeName ? refOfTypeName(found.typeName) : undefined;
+        }
+        case "MemberExpression": {
+            if (expr.computed) return undefined;
+            const name = fieldNameOf(expr.property);
+            const holder = name === undefined ? undefined : refOfExpr(expr.object, chain, thisCls);
+            if (!holder || name === undefined) return undefined;
+            if ("foreign" in holder) return { foreign: { ...holder.foreign, path: [...holder.foreign.path, name] } };
+            const typeName = (existingField(holder.cls, name) ?? getterOf(holder.cls, name))?.typeName;
+            return typeName ? refOfTypeName(typeName) : undefined;
+        }
+        default:
+            return undefined;
+    }
+}
+
+/** The class in this file `expr` is an instance of; see refOfExpr. */
+function classOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null): number | undefined {
+    const ref = refOfExpr(expr, chain, thisCls);
+    return ref && "cls" in ref ? ref.cls : undefined;
+}
+
+/** `expr`'s receiver when its class is in another file. */
+function foreignOf(expr: TSESTree.Node, chain: Scope[], thisCls: number | null): ForeignReceiver | undefined {
+    const ref = refOfExpr(expr, chain, thisCls);
+    return ref && "foreign" in ref ? ref.foreign : undefined;
+}
+
+/**
+ * The field node an expression is, when it is one: `o.x` with `o`'s class
+ * known — seen through `!` and a logical assignment, as `thisFieldOf` does.
+ */
+function fieldOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null): Binding | undefined {
+    if (expr.type === "TSNonNullExpression") return fieldOfExpr(expr.expression, chain, thisCls);
+    if (expr.type === "AssignmentExpression" && ["??=", "||=", "&&="].includes(expr.operator)) {
+        return fieldOfExpr(expr.left, chain, thisCls);
+    }
+    if (expr.type !== "MemberExpression" || expr.computed) return undefined;
+    const name = fieldNameOf(expr.property);
+    const cls = name === undefined ? undefined : classOfExpr(expr.object, chain, thisCls);
+    return cls === undefined || name === undefined ? undefined : existingField(cls, name);
+}
+
 /**
  * Gap 20, after the walk: give every field a node, point each write's
  * placeholder at it, and attach each read. A field nothing declares gets its
@@ -407,6 +593,7 @@ function fieldOwner(cls: number, name: string): number | undefined {
 function resolveFields(results: Results): Map<number, Feed[]> {
     const answers = new Map<number, Feed[]>();
     const fields = new Map(declaredFields);
+    resolvedFields = fields;
     const fieldFor = (cls: number, name: string, at?: TSESTree.Node): Binding | undefined => {
         const owner = fieldOwner(cls, name);
         if (owner === undefined) return undefined;
@@ -440,6 +627,54 @@ function resolveFields(results: Results): Map<number, Feed[]> {
         const named = methodBindings.filter((m) => m.binding.name === read.use.name).map((m) => m.binding);
         const method = methodOfClass(read.cls, named);
         if (method) attachUse(method, read.use, read.inReturnStatement, read.fn);
+    }
+    // `o.x` on a typed receiver reads the field — or, read without a call, the
+    // method, as `this.m` does.
+    for (const read of memberReads) {
+        const cls = classOfExpr(read.object, read.chain, read.thisClass);
+        if (cls === undefined) {
+            const receiver = foreignOf(read.object, read.chain, read.thisClass);
+            if (receiver) {
+                results.deferredMemberReads.push({
+                    receiver, member: read.name, use: read.use, inReturnStatement: read.inReturnStatement, fn: read.fn,
+                });
+            }
+            continue;
+        }
+        const field = existingField(cls, read.name);
+        if (field) {
+            attachUse(field, read.use, read.inReturnStatement, read.fn);
+            continue;
+        }
+        const named = methodBindings.filter((m) => m.binding.name === read.name).map((m) => m.binding);
+        const method = methodOfClass(cls, named);
+        if (method) attachUse(method, read.use, read.inReturnStatement, read.fn);
+    }
+    // `o.x = v` writes `o`'s field `x`; `o.x[k] = v` and `o.x.p = v` write
+    // through it. Neither invents a field, and with none the write keeps the
+    // targets it had before.
+    // The assignment's value also keeps going where the expression around it
+    // goes (gap 5's rule), field or not.
+    for (const write of memberWrites) {
+        const field = (write.left.computed ? undefined : fieldOfExpr(write.left, write.chain, write.thisClass))
+            ?? fieldOfExpr(write.left.object, write.chain, write.thisClass);
+        const receiver = field ? undefined : foreignOf(write.left.object, write.chain, write.thisClass);
+        if (receiver) {
+            // Answered in analyse.ts; the placeholder stays until then.
+            pendingForeignWrites.push({
+                receiver, id: write.id, fallback: write.fallback, fallbackInferred: write.fallbackInferred,
+                ...(!write.left.computed && { member: fieldNameOf(write.left.property) }),
+            });
+            continue;
+        }
+        const around = write.fallback.map((t) => feedOf(t, write.fallbackInferred));
+        answers.set(write.id, field ? [feedOf(field, false), ...around] : around);
+    }
+    // Writes through a field feed it only when it exists; see FieldThroughWrite.
+    for (const write of fieldThroughWrites) {
+        const field = fieldFor(write.cls, write.name);
+        const around = write.fallback.map((t) => feedOf(t, write.fallbackInferred));
+        answers.set(write.id, !field ? around : write.keepFallback ? [feedOf(field, false), ...around] : [feedOf(field, false)]);
     }
     return answers;
 }
@@ -625,6 +860,11 @@ export function collectVariables(
     fieldNames = new Map();
     fieldWrites = [];
     fieldReads = [];
+    fieldThroughWrites = [];
+    memberReads = [];
+    memberWrites = [];
+    pendingForeignWrites = [];
+    resolvedFields = new Map();
     chainCache = null;
     // Same reasoning for the walk state. A balanced walk leaves both at their
     // initial value anyway; resetting means a file that threw mid-walk can't
@@ -636,6 +876,9 @@ export function collectVariables(
         lookups: { resolved: 0, unresolved: 0, external: 0 }, 
         deferredCallFeeds: [],
         deferredMethodUses: [],
+        deferredMemberReads: [],
+        deferredMemberWrites: [],
+        topLevel: new Map(),
         exports: new Map(),
         reExports: [],
     };
@@ -643,7 +886,11 @@ export function collectVariables(
     // the same name can be found without ambiguity. Created fresh per call so
     // repeated invocations don't leak declarations/uses from earlier walks.
     const stack: Scope[] = [{ name: "global", declarations: [], savedFeedTargets: [], savedFunction: null }];
+    fileScope = stack[0]!;
     walkVariables(node, results, stack);
+    for (const declaration of stack[0]!.declarations) {
+        if (!results.topLevel.has(declaration.name)) results.topLevel.set(declaration.name, declaration);
+    }
     results.declarations.push(...stack[0]!.declarations);   // save global
     // Re-lookup: Every declaration is walked with pendingUses so it's 
     // time for pending uses to resolve.
@@ -694,15 +941,27 @@ export function collectVariables(
  * inferred, the same as gap 18 does when the walk passes through directly.
  */
 function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>): void {
-    if (pendingCalls.length === 0 && pendingCallees.length === 0 && pendingTargets.length === 0 && fieldAnswers.size === 0) return;
+    if (
+        pendingCalls.length === 0 && pendingCallees.length === 0 && pendingTargets.length === 0 &&
+        fieldAnswers.size === 0 && pendingForeignWrites.length === 0 && results.deferredMemberReads.length === 0
+    ) return;
 
     // Field writes (gap 20) are answered already; their placeholders are
     // rewritten by the same pass as everything else.
     const answers = new Map<number, Feed[]>(fieldAnswers);
     const deferred: { entry: Results["deferredCallFeeds"][number]; fallback: Binding[] }[] = [];
     for (const call of pendingCalls) {
-        const { callee, importReceiver } = resolveSite(call.site);
+        const { callee, importReceiver, foreignReceiver } = resolveSite(call.site);
         const name = call.site.name;
+        if (foreignReceiver) {
+            const entry = {
+                callee: foreignReceiver.imp, member: name, receiver: foreignReceiver,
+                argIndex: call.argIndex, id: call.id, fallback: [],
+            };
+            results.deferredCallFeeds.push(entry);
+            deferred.push({ entry, fallback: call.fallback });
+            continue;
+        }
         // Gap 25: `C.m(x)` with `C` imported. Same hand-off as an imported
         // function, keyed by the class's import and the method's name.
         if (importReceiver) {
@@ -727,7 +986,9 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
         const param = paramAt(callee?.params, call.argIndex);
         answers.set(call.id, param
             ? [{ ...feedOf(param, false), call: call.site.start }]
-            : call.fallback.map((target) => feedOf(target, true)));
+            : call.storeTarget
+                ? [feedOf(call.storeTarget, false)]
+                : call.fallback.map((target) => feedOf(target, true)));
         trace("resolve", param
             ? `call ${name}(arg ${call.argIndex}) -> param ${param.name} at offset ${param.start}`
             : `call ${name}(arg ${call.argIndex}) -> no parameter, passes through`);
@@ -746,9 +1007,15 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
     // resolved to — and of nothing at all when it didn't. Attached before the
     // rewrite below, since its feeds can hold placeholders of their own.
     for (const pending of pendingCallees) {
-        const { callee, external, unresolved, importReceiver } = resolveSite(pending.site);
+        const { callee, external, unresolved, importReceiver, foreignReceiver } = resolveSite(pending.site);
         if (callee) {
             attachUse(callee, pending.use, pending.inReturnStatement, pending.fn);
+            results.lookups.resolved++;
+        } else if (foreignReceiver) {
+            results.deferredMethodUses.push({
+                receiver: foreignReceiver.imp, receiverRef: foreignReceiver, member: pending.site.name,
+                use: pending.use, inReturnStatement: pending.inReturnStatement, fn: pending.fn,
+            });
             results.lookups.resolved++;
         } else if (importReceiver) {
             // Gap 25: attached in analyse.ts once the import finds the class.
@@ -774,12 +1041,20 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
     for (const { entry, fallback } of deferred) {
         entry.fallback = fallback.map((target) => feedOf(target, true)).flatMap(expand);
     }
+    for (const write of pendingForeignWrites) {
+        results.deferredMemberWrites.push({
+            receiver: write.receiver, file: currentFile, id: write.id,
+            around: write.fallback.map((target) => feedOf(target, write.fallbackInferred)).flatMap(expand),
+            ...(write.member !== undefined && { member: write.member }),
+        });
+    }
 
     // Gap 25's deferred method uses belong to no declaration in this file yet,
     // but their feeds can hold this file's placeholders (`f(C.m(x))`) too.
     const uses = [
         ...results.declarations.flatMap((declaration) => declaration.uses),
         ...results.deferredMethodUses.map((deferredUse) => deferredUse.use),
+        ...results.deferredMemberReads.map((deferredRead) => deferredRead.use),
     ];
     for (const use of uses) {
         if (!use.feeds?.some((fed) => fed.start < 0)) continue;
@@ -945,6 +1220,25 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
     // `export default () => {}` declares nothing the rest of the project can
     // address, so there is deliberately no entry: an importer of it links to
     // nothing, which is the honest outcome rather than a guessed one.
+    // `export default new Environment()` — Outline's env. The instance gets a
+    // node of its own, named `default`, holding the class (gap 20), so that
+    // `import env from` links to something whose class is known.
+    if (node.type === "ExportDefaultDeclaration" && node.declaration.type === "NewExpression") {
+        const instance = makeBinding({ name: "default", loc: node.declaration.loc, range: node.declaration.range }, "declaration", "variable", "const");
+        const typeName = newedClassOf(node.declaration);
+        if (typeName) instance.typeName = typeName;
+        stack[0]!.declarations.push(instance);
+        results.exports.set("default", "default");
+        const previous = currentFeedTargets;
+        const previousInferred = currentFeedsInferred;
+        currentFeedTargets = [instance];
+        currentFeedsInferred = false;
+        walkVariables(node.declaration, results, stack);
+        currentFeedTargets = previous;
+        currentFeedsInferred = previousInferred;
+        return;
+    }
+
     if (node.type === "ExportDefaultDeclaration") {
         const declaration = node.declaration as any;
         const name =
@@ -998,6 +1292,9 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             // Everything pushed by this declarator — one name normally, several
             // for a destructuring pattern, none for `let x` with no init.
             const targets = scopeDeclarations.slice(before);
+            // `const c = new C()` holds a C (gap 20), unless annotated otherwise.
+            const newed = newedClassOf(decl.init);
+            if (newed && targets.length === 1 && !targets[0]!.typeName) targets[0]!.typeName = newed;
 
             const previous = currentFeedTargets;   // save
             const previousInferred = currentFeedsInferred;
@@ -1164,6 +1461,8 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             const id = param.parameter.type === "AssignmentPattern" ? param.parameter.left : param.parameter;
             if (id.type !== "Identifier") continue;
             const field = declareField(cls, id.name, param, results);
+            const typeName = typeNameOf(id.typeAnnotation);
+            if (typeName) field.typeName = typeName;
             const declared = paramDeclarations.find((p) => p.start === id.range[0]);
             declared?.uses.push({ ...makeUse(id), feeds: [feedOf(field, false)] });
         }
@@ -1266,6 +1565,15 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             return;
         }
 
+        // `this.items.push(x)`, `this.cache.set(k, v)`: when the call resolves
+        // to no method of ours, the arguments go into the field's value. A
+        // field whose class has its own `add` calls that instead — so this is
+        // the call's fallback, decided in resolvePendingCalls, not a shortcut.
+        const storedInto = node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+            calleeName !== undefined && STORING_METHODS.has(calleeName)
+            ? thisFieldOf(node.callee.object)
+            : undefined;
+
         if (calleeName !== undefined) {
             // Resolved after the walk (resolvePendingCalls), never here: see
             // CallSite. Every argument gets a placeholder target in the meantime.
@@ -1286,7 +1594,10 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
                 // callee, and one declared later. With every callee resolved
                 // after the walk, they are the general case.
                 const target = placeholder(calleeName, node.range[0]);
-                pendingCalls.push({ site, argIndex, id: target.start, fallback: save });
+                pendingCalls.push({
+                    site, argIndex, id: target.start, fallback: save,
+                    ...(storedInto !== undefined && { storeTarget: throughWriteTarget(storedInto, save, true, false) }),
+                });
 
                 // Gap 18: with no parameter to feed, fall through to the enclosing
                 // target instead of dropping the argument. `x = y.replace(z)` used
@@ -1407,6 +1718,8 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             return;
         }
         const field = declareField(cls, name, node.key, results);
+        const typeName = typeNameOf(node.typeAnnotation) ?? newedClassOf(node.value);
+        if (typeName) field.typeName = typeName;
         const previous = currentFeedTargets;
         const previousInferred = currentFeedsInferred;
         currentFeedTargets = [field];
@@ -1472,6 +1785,11 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
         walkVariables(node.value, results, stack); // walk
         currentFeedTargets = previous; // restore
         currentFeedsInferred = previousInferred;
+        // `get req(): HonoRequest` — reading `x.req` gives a HonoRequest (gap 20).
+        if (node.kind === "get") {
+            const typeName = typeNameOf(node.value.returnType);
+            if (typeName) methodBinding.typeName = typeName;
+        }
         if (node.kind === "constructor" && methodBinding.methodOf !== undefined) {
             constructorParams.set(methodBinding.methodOf, methodBinding.params ?? []);
         }
@@ -1532,6 +1850,25 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
                 currentFeedTargets = [target];
                 currentFeedsInferred = false;
             }
+        } else if (node.left.type === "MemberExpression") {
+            // `this.x[k] = v`, `this.x.p = v`, `(this.x ??= {})[k] = v`: a write
+            // through the field changes what it holds.
+            const name = thisFieldOf(node.left.object);
+            if (name !== undefined) {
+                currentFeedTargets = [throughWriteTarget(name, previous, previousInferred, true)];
+                currentFeedsInferred = false;
+            } else {
+                // `o.x = v` with `o` some other receiver: which field, if any,
+                // waits for `o`'s class (resolveFields).
+                const target = placeholder(fieldNameOf(node.left.property) ?? "member");
+                target.kind = "field";
+                memberWrites.push({
+                    left: node.left, chain: chainOf(stack), thisClass, id: target.start,
+                    fallback: previous, fallbackInferred: previousInferred,
+                });
+                currentFeedTargets = [target];
+                currentFeedsInferred = false;
+            }
         }
         walkVariables(node.right, results, stack);
         // Restore currentFeedTargets to its previous value after handling AssignmentExpression
@@ -1554,6 +1891,20 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             }
             fieldReads.push({ cls: thisClass!, use, inReturnStatement, fn: currentFunction });
             return;
+        }
+        // `o.x` with any other receiver: `o`'s field, once its class is known.
+        // `o` itself is still read below, as it always was.
+        const memberName = node.computed ? undefined : fieldNameOf(node.property);
+        if (memberName !== undefined) {
+            const use = makeUse(node.property);
+            use.name = memberName;
+            if (currentFeedTargets.length > 0) {
+                use.feeds = currentFeedTargets.map(t => feedOf(t, currentFeedsInferred));
+            }
+            memberReads.push({
+                object: node.object, name: memberName, use, chain: chainOf(stack), thisClass,
+                inReturnStatement, fn: currentFunction,
+            });
         }
         walkVariables(node.object, results, stack);
         if (node.computed) walkVariables(node.property, results, stack);
@@ -1628,6 +1979,8 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
         classStack.push(id);
         if (node.superClass?.type === "Identifier") {
             classSupers.set(id, { name: node.superClass.name, chain: chainOf(stack) });
+            const binding = classBindings.get(id);
+            if (binding) binding.superName = node.superClass.name;
         }
         savedThisClasses.push(thisClass);
         thisClass = id;
@@ -1715,10 +2068,14 @@ export function collectPatternNames(pattern: TSESTree.Node | null, declarations:
     switch (pattern.type) {
         // If the type is an identifier, it makes a Binding with a "declaration" tag
         // (because the variable is being declared)
-        case "Identifier":
+        case "Identifier": {
             trace("declare", `${pattern.name} (${kind}) at offset ${pattern.range[0]}`);
-            declarations.push(makeBinding(pattern, "declaration", kind, varType));
+            const binding = makeBinding(pattern, "declaration", kind, varType);
+            const typeName = typeNameOf(pattern.typeAnnotation);
+            if (typeName) binding.typeName = typeName;
+            declarations.push(binding);
             break;
+        }
 
         // { query, limit = 10 } — each property's value is itself a pattern;
         // { ...rest } shows up as a RestElement among the properties
