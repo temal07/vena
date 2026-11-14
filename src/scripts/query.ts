@@ -211,6 +211,8 @@ function fileMatches(graph: Graph, node: GraphNode, spec: string): boolean {
  *   res              — any node named `res` (convenient, often ambiguous)
  *   compose.ts:38    — the node at that file and line
  *   compose.ts:res   — the node named `res` in that file
+ *   compose.ts:38:res — the node named `res` on that line, the form agents
+ *                      tend to write, and the one ambiguity hints print
  *
  * Split on the *last* colon so paths keep working, then let the right-hand side
  * decide: all digits means a line number, anything else means a name.
@@ -220,6 +222,11 @@ function fileMatches(graph: Graph, node: GraphNode, spec: string): boolean {
  * into an id arithmetically — resolution is a scan.
  */
 export function resolveTarget(graph: Graph, address: string): GraphNode[] {
+    const withName = lineAndName(address);
+    if (withName) {
+        return graph.nodes.filter((node) =>
+            node.line === withName.line && node.name === withName.name && fileMatches(graph, node, withName.file));
+    }
     const colon = address.lastIndexOf(":");
     if (colon === -1) return graph.nodes.filter((node) => node.name === address);
 
@@ -231,6 +238,28 @@ export function resolveTarget(graph: Graph, address: string): GraphNode[] {
         return graph.nodes.filter((node) => node.line === line && fileMatches(graph, node, filePart));
     }
     return graph.nodes.filter((node) => node.name === rest && fileMatches(graph, node, filePart));
+}
+
+/** `file:line:name`, split — or undefined for any other form. */
+function lineAndName(address: string): { file: string; line: number; name: string } | undefined {
+    const match = address.match(/^(.+):(\d+):([^:/]+)$/);
+    return match ? { file: match[1]!, line: Number(match[2]), name: match[3]! } : undefined;
+}
+
+/**
+ * For a `file:line:name` that matched nothing: the declaration of that name in
+ * that file closest to the line. An off-by-a-few line number is the usual
+ * mistake, and the name says what was meant.
+ */
+export function nearestNamed(graph: Graph, address: string): GraphNode | undefined {
+    const wanted = lineAndName(address);
+    if (!wanted) return undefined;
+    let best: GraphNode | undefined;
+    for (const node of graph.nodes) {
+        if (node.name !== wanted.name || !fileMatches(graph, node, wanted.file)) continue;
+        if (!best || Math.abs(node.line - wanted.line) < Math.abs(best.line - wanted.line)) best = node;
+    }
+    return best;
 }
 
 /** `fileMatches` for a path rather than a node. */
@@ -493,8 +522,10 @@ const USAGE =
     "\n" +
     "Usage: vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]\n" +
     "  <target>      what to trace: file:line (`compose.ts:38`), file:name\n" +
-    "                (`compose.ts:res`), or a bare name (`res`). Ambiguous input\n" +
-    "                lists the matches with addresses you can paste back.\n" +
+    "                (`compose.ts:res`), file:line:name (`compose.ts:38:res`), or\n" +
+    "                a bare name (`res`). Ambiguous input lists the matches with\n" +
+    "                addresses you can paste back. A line that declares nothing\n" +
+    "                traces the flow through that line.\n" +
     "  [graph.json]  graph to read (default: ./graph.json, written by `vena`)\n" +
     "  --back        where did this value come from? (default: where does it go?)\n" +
     "  --strict      proven edges only — drop flow assumed through unresolved calls\n" +
@@ -605,6 +636,16 @@ async function main(): Promise<void> {
         strict: args.strict,
     };
 
+    // `file:line:name` with the line a little off: the name decides.
+    if (starts.length === 0) {
+        const nearest = nearestNamed(graph, target);
+        if (nearest) {
+            console.log(`vena-trace: no ${target}; tracing ${where(graph, nearest)}:${nearest.name}, the nearest \`${nearest.name}\` in that file.`);
+            console.log("");
+            starts.push(nearest);
+        }
+    }
+
     if (starts.length === 0) {
         // Nothing is declared on that line: trace what the line does instead.
         const line = resolveLine(graph, target);
@@ -644,7 +685,7 @@ async function main(): Promise<void> {
         // message hands back addresses that can be pasted straight into a rerun.
         console.log(`vena-trace: ${starts.length} declarations match ${target}; tracing the first.`);
         console.log(`vena-trace: re-run with one of these to pick another:`);
-        for (const start of starts) console.log(`  ${where(graph, start)} [${start.kind}] ${start.name}`);
+        for (const start of starts) console.log(`  ${where(graph, start)}:${start.name} [${start.kind}]`);
         console.log("");
     }
 

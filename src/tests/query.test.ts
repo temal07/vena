@@ -6,6 +6,7 @@ import {
     parseArgs,
     resolveTarget,
     resolveLine,
+    nearestNamed,
     indexGraph,
     traverse,
     where,
@@ -172,6 +173,28 @@ test("resolveTarget: a partial filename does not match on a non-segment boundary
 
 test("resolveTarget: an absolute path works as well as a relative one", () => {
     expect(resolveTarget(GRAPH, "/p/b.ts:3")).toHaveLength(1);
+});
+
+// Agents write the name after the line — `index.ts:33:operation` — which split on
+// the last colon looked for a file called `index.ts:33`.
+test("resolveTarget: file:line:name picks the node with that name on that line", () => {
+    const found = resolveTarget(GRAPH, "a.ts:3:shared");
+    expect(found).toHaveLength(1);
+    expect(found[0]!.file).toBe("/p/a.ts");
+    expect(resolveTarget(GRAPH, "a.ts:2:y").map((n) => n.name)).toEqual(["y"]);
+});
+
+test("resolveTarget: file:line:name needs both to match", () => {
+    expect(resolveTarget(GRAPH, "a.ts:3:x")).toHaveLength(0);
+    expect(resolveTarget(GRAPH, "b.ts:3:x")).toHaveLength(0);
+});
+
+// A line number off by a few is the usual mistake; the name says what was meant.
+test("nearestNamed: the closest same-named declaration in that file", () => {
+    expect(nearestNamed(GRAPH, "a.ts:9:y")?.line).toBe(2);
+    expect(nearestNamed(GRAPH, "b.ts:1:shared")?.file).toBe("/p/b.ts");
+    expect(nearestNamed(GRAPH, "a.ts:2:nope")).toBeUndefined();
+    expect(nearestNamed(GRAPH, "a.ts:y")).toBeUndefined();
 });
 
 test("resolveTarget: no match returns empty rather than throwing", () => {
