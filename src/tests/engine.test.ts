@@ -1888,3 +1888,79 @@ test("gap 20: a subclass's own member shadows the inherited one across files", a
     expect(edges).toContain("x -> key");
     expect(edges).not.toContain("x -> id");
 });
+
+// ==== Gap 26: destructured parameters ====
+
+// `function documentCreator(ctx, { title, text, … })` declares one parameter
+// per position, but the parameter list was flat — one entry per *name* — so
+// arguments matched names by position: the whole second argument landed on
+// `title`, and the third argument on `text`. Outline's GitLab plugin showed it
+// as `teamId -> accessToken`.
+test("gap 26: an object-literal argument's properties reach the destructured names", () => {
+    const edges = feedsWithMarks(
+        `function create(ctx, { title, text }) { return title } const c = 1; const t = "a"; const x = "b"; create(c, { title: t, text: x });`);
+    expect(edges).toEqual(expect.arrayContaining(["c -> ctx", "t -> title", "x -> text"]));
+    expect(edges).not.toContain("t -> text");
+    expect(edges).not.toContain("x -> title");
+});
+
+test("gap 26: shorthand and renamed properties reach the right names", () => {
+    const edges = feedsWithMarks(
+        `function f({ id, name: label }) { return label } const id = 1; const n = "a"; f({ id, name: n });`);
+    expect(edges).toEqual(expect.arrayContaining(["id -> id", "n -> label"]));
+    expect(edges).not.toContain("n -> id");
+});
+
+test("gap 26: a parameter after a destructured one gets its own argument", () => {
+    const edges = feedsWithMarks(
+        `function f({ a, b }, after) { return after } const o = {}; const z = 1; f(o, z);`);
+    expect(edges).toContain("z -> after");
+    expect(edges).not.toContain("z -> b");
+});
+
+// Passing a whole object to a destructured parameter splits it into every
+// name, exactly as `const { a, b } = o` does.
+test("gap 26: a non-literal argument feeds every destructured name", () => {
+    expect(feedsWithMarks(`function f({ a, b }) { return a } const o = {}; f(o);`))
+        .toEqual(expect.arrayContaining(["o -> a", "o -> b"]));
+});
+
+test("gap 26: a property the callee doesn't destructure flows nowhere", () => {
+    const edges = feedsWithMarks(`function f({ a }) { return a } const x = 1; const y = 2; f({ a: x, other: y });`);
+    expect(edges).toContain("x -> a");
+    expect(edges.filter((e) => e.startsWith("y ") || e.startsWith("~y "))).toEqual([]);
+});
+
+test("gap 26: a destructured rest collects the other properties", () => {
+    expect(feedsWithMarks(`function f({ a, ...rest }) { return rest } const x = 1; const y = 2; f({ a: x, b: y });`))
+        .toEqual(expect.arrayContaining(["x -> a", "y -> rest"]));
+});
+
+test("gap 26: a destructured parameter with a default still maps by key", () => {
+    expect(feedsWithMarks(`function f({ a, b } = {}) { return a } const x = 1; f({ b: x });`)).toContain("x -> b");
+});
+
+// A plain parameter receiving an object literal gets the whole object, so
+// every property flows into it, as before.
+test("gap 26: a plain parameter receives every property of an object literal", () => {
+    expect(feedsWithMarks(`function f(opts) { return opts } const x = 1; const y = 2; f({ a: x, b: y });`))
+        .toEqual(expect.arrayContaining(["x -> opts", "y -> opts"]));
+});
+
+test("gap 26: destructured parameters map by key across files", async () => {
+    const edges = await crossFileEdges({
+        "creator.ts": `export function create(ctx, { title, text }) { return title }`,
+        "main.ts": `import { create } from "./creator"; const c = 1; const t = "a"; const x = "b"; create(c, { title: t, text: x });`,
+    });
+    expect(edges).toEqual(expect.arrayContaining(["c -> ctx", "t -> title", "x -> text"]));
+    expect(edges).not.toContain("x -> title");
+});
+
+test("gap 26: a method's destructured parameter maps by key across files", async () => {
+    const edges = await crossFileEdges({
+        "svc.ts": `export class Svc { static make({ id, name }) { return id } }`,
+        "main.ts": `import { Svc } from "./svc"; const i = 1; const n = "a"; Svc.make({ id: i, name: n });`,
+    });
+    expect(edges).toEqual(expect.arrayContaining(["i -> id", "n -> name"]));
+    expect(edges).not.toContain("n -> id");
+});

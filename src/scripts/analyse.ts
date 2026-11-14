@@ -1,4 +1,4 @@
-import { attachUse, collectVariables, paramAt, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
+import { argTargets, attachUse, collectVariables, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
 import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
 import type { Binding, ForeignReceiver, Graph, GraphEdge, Occurrence, Results, Use } from "./types";
@@ -533,8 +533,10 @@ export async function analyse(projectDir: string): Promise<{
     linked: 0,
   };
 
-  /** Gap 16: placeholder node id → the parameter it turned out to mean. */
-  const deferredFeedResolutions = new Map<string, Binding>();
+  /** Gap 16: placeholder node id → the parameters it turned out to mean —
+   *  several for a whole object passed to a destructured one (gap 26), none
+   *  for a property the callee doesn't read. */
+  const deferredFeedResolutions = new Map<string, Binding[]>();
   /** Gap 20: placeholder node id → where an assignment's value goes besides
    *  the field it writes — the enclosing targets, proven or not as they were. */
   const aroundFeeds = new Map<string, Feed[]>();
@@ -597,10 +599,10 @@ export async function analyse(projectDir: string): Promise<{
       // class they reach can be one more import away.
       for (const d of fileResults.deferredCallFeeds) {
         if (d.callee !== binding || d.member !== undefined) continue;
-        const realParam = paramAt(realDec.params, d.argIndex);
-        if (!realParam) continue;
-        // Set the key value pair HERE ("file.ts:-1": realParam (Binding))
-        deferredFeedResolutions.set(nodeId(binding.file, d.id), realParam);
+        const realParams = argTargets(realDec, d.argIndex, d.key);
+        if (!realParams) continue;
+        // Set the key value pair HERE ("file.ts:-1": the parameters it reaches)
+        deferredFeedResolutions.set(nodeId(binding.file, d.id), realParams);
       }
 
       realDec.uses.push(...binding.uses);
@@ -660,8 +662,8 @@ export async function analyse(projectDir: string): Promise<{
     for (const d of fileResults.deferredCallFeeds) {
       if (d.member === undefined) continue;
       const cls = calledClass(d.callee, d.receiver);
-      const realParam = paramAt(cls && methodOfClass(cls, d.member)?.params, d.argIndex);
-      if (realParam) deferredFeedResolutions.set(nodeId(d.callee.file, d.id), realParam);
+      const realParams = argTargets(cls && methodOfClass(cls, d.member), d.argIndex, d.key);
+      if (realParams) deferredFeedResolutions.set(nodeId(d.callee.file, d.id), realParams);
     }
     // The method name is a use of the method and carries the call's result on.
     // With no such method it is dropped, as the engine drops one it can't resolve.
@@ -685,7 +687,7 @@ export async function analyse(projectDir: string): Promise<{
         const holder = classOfReceiver(d.receiver, d.receiver.path.slice(0, -1));
         field = holder && fieldOfClass(holder, d.receiver.path[d.receiver.path.length - 1]!);
       }
-      if (field) deferredFeedResolutions.set(key, field);
+      if (field) deferredFeedResolutions.set(key, [field]);
       aroundFeeds.set(key, d.around);
     }
   }
@@ -706,11 +708,14 @@ export async function analyse(projectDir: string): Promise<{
     // if fed.start < 0, this is the <blank> that we set in engine.ts
     if (fed.start >= 0) return [fed];
     const key = nodeId(fed.file, fed.start);
-    const realParam = deferredFeedResolutions.get(key);
+    const realParams = deferredFeedResolutions.get(key);
     // Gap 20: an assignment's value also goes where the expression around it does.
     const around = (aroundFeeds.get(key) ?? []).flatMap(expandDeferred);
-    if (realParam) {
-      return [{ ...fed, name: realParam.name, file: realParam.file, line: realParam.line, start: realParam.start }, ...around];
+    if (realParams) {
+      return [
+        ...realParams.map((p) => ({ ...fed, name: p.name, file: p.file, line: p.line, start: p.start })),
+        ...around,
+      ];
     }
     if (aroundFeeds.has(key)) return around;
     const fallback = deferredFallbacks.get(key);

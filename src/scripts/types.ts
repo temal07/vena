@@ -48,6 +48,20 @@ export type Kind = "function" |
  * declaration (see `nodeId` in flow.ts), since a byte offset is unique
  * within a file.
  */
+/**
+ * Gap 26: one declared parameter position. `names` is every name it binds —
+ * one for `x`, several for `{ a, b }` or `[a, b]`. For an object pattern,
+ * `keys` says which property feeds which names and `restKey` is a `...rest`
+ * inside it; `rest` marks a trailing `...args`, which takes every argument
+ * from its position on.
+ */
+export type ParamSlot = {
+    names: Binding[];
+    keys?: Record<string, Binding[]>;
+    restKey?: Binding;
+    rest?: boolean;
+};
+
 export interface Binding {
     /** For `kind: "import"` only: the module specifier the import came from
      *  (e.g. `"./engine"` or `"acorn"`), rewritten to an absolute path for
@@ -84,6 +98,10 @@ export interface Binding {
      *  both named functions and anonymous functions assigned to a variable
      *  (`const foo = () => {}`). */
     params?: Binding[];
+    /** For functions: the parameters by *position* (gap 26). `params` is
+     *  every name, flat, which is what a destructured parameter broke:
+     *  arguments were matched to names by index. */
+    slots?: ParamSlot[];
     /** On a parameter only: it is `...rest`, so every argument from its
      *  position on lands in it (gap 25). */
     rest?: boolean;
@@ -302,6 +320,8 @@ export interface Results {
         member?: string;
         /** Gap 20: `o.m(x)` with `o`'s class reached through this foreign receiver. */
         receiver?: ForeignReceiver;
+        /** Gap 26: the property of an object-literal argument this is. */
+        key?: string;
     }[];
     /**
      * Gap 25: the method name in `C.m(x)` with `C` an imported class. It is a

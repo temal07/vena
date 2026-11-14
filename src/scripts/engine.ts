@@ -1,4 +1,4 @@
-import type { Binding, Kind, Scope, Results, ReExport, Use, ForeignReceiver } from "./types";
+import type { Binding, Kind, Scope, Results, ReExport, Use, ForeignReceiver, ParamSlot } from "./types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { resolve, dirname, isAbsolute } from "path";
 import { BUILTIN_METHODS, KNOWN_GLOBALS } from "./globals";
@@ -147,6 +147,8 @@ type PendingCall = {
     /** Gap 20: for `this.x.push(arg)`, a write through field `x` — where the
      *  argument goes when the call reaches no parameter. */
     storeTarget?: Binding;
+    /** Gap 26: this is one property of an object-literal argument. */
+    key?: string;
 };
 
 let pendingCalls: PendingCall[] = [];
@@ -209,7 +211,7 @@ let classSupers = new Map<number, { name: string; chain: Scope[] }>();
  */
 let classBindings = new Map<number, Binding>();
 /** Each class's own constructor's parameters, when it declares one. */
-let constructorParams = new Map<number, Binding[]>();
+let constructorParams = new Map<number, { params: Binding[]; slots: ParamSlot[] }>();
 
 /** Fields declared outright, keyed `${class}:${name}`. */
 let declaredFields = new Map<string, Binding>();
@@ -393,9 +395,10 @@ function inheritConstructors(): void {
         const seen = new Set<number>();
         for (let c: number | undefined = cls; c !== undefined && !seen.has(c); c = superclassOf(c)) {
             seen.add(c);
-            const params = constructorParams.get(c);
-            if (params) {
-                binding.params = params;
+            const own = constructorParams.get(c);
+            if (own) {
+                binding.params = own.params;
+                binding.slots = own.slots;
                 break;
             }
         }
@@ -695,17 +698,77 @@ type Feed = NonNullable<Use["feeds"]>[number];
 
 /** A feed entry for `target`, flagged inferred only when it is, and carrying
  *  the call it enters when `target` is a per-call parameter copy. */
-/**
- * The parameter an argument at `index` lands in: the one at that position, or
- * a trailing `...rest`, which takes every argument from its position on.
- */
-export function paramAt(params: Binding[] | undefined, index: number): Binding | undefined {
-    if (!params) return undefined;
-    const exact = params[index];
-    if (exact) return exact;
-    const last = params[params.length - 1];
-    return last?.rest && index >= params.length - 1 ? last : undefined;
+/** The leaf names a pattern binds, by the start of each identifier. */
+function leafStarts(pattern: TSESTree.Node | null | undefined, into: Set<number>): Set<number> {
+    if (!pattern) return into;
+    switch (pattern.type) {
+        case "Identifier": into.add(pattern.range[0]); break;
+        case "AssignmentPattern": leafStarts(pattern.left, into); break;
+        case "RestElement": leafStarts(pattern.argument, into); break;
+        case "ArrayPattern": for (const element of pattern.elements) leafStarts(element, into); break;
+        case "ObjectPattern":
+            for (const prop of pattern.properties) leafStarts(prop.type === "Property" ? prop.value : prop, into);
+            break;
+        case "TSParameterProperty": leafStarts(pattern.parameter, into); break;
+    }
+    return into;
 }
+
+/** Gap 26: the slot one parameter node declares, given the names it bound. */
+function slotOf(param: TSESTree.Parameter, names: Binding[]): ParamSlot {
+    const slot: ParamSlot = { names };
+    if (param.type === "RestElement") slot.rest = true;
+    // `{ a, b } = {}` is still an object pattern, with a default.
+    const pattern = param.type === "AssignmentPattern" ? param.left : param;
+    if (pattern.type !== "ObjectPattern") return slot;
+    slot.keys = {};
+    for (const prop of pattern.properties) {
+        if (prop.type === "RestElement") {
+            const restStart = leafStarts(prop.argument, new Set());
+            slot.restKey = names.find((n) => restStart.has(n.start));
+            continue;
+        }
+        if (prop.computed) continue;
+        const key = prop.key.type === "Identifier" ? prop.key.name
+            : prop.key.type === "Literal" ? String(prop.key.value) : undefined;
+        if (key === undefined) continue;
+        const starts = leafStarts(prop.value, new Set());
+        slot.keys[key] = names.filter((n) => starts.has(n.start));
+    }
+    return slot;
+}
+
+/**
+ * Gap 26: the parameters an argument lands in. `index` is the argument's
+ * position; `key` is set when it is one property of an object-literal argument.
+ *
+ *   - a plain or array parameter: its names, whatever the key;
+ *   - an object pattern: with a key, the names that property binds, or the
+ *     pattern's `...rest`, or none — the callee doesn't read it; without one,
+ *     every name, as `const { a, b } = o` gives each a part of `o`;
+ *   - past the last parameter: a trailing `...args`, which takes them all.
+ *
+ * Undefined when there is no parameter at that position (or no slots at all):
+ * the caller's fallback applies, as for an unknown call. An empty list is an
+ * answer — the value reaches no parameter.
+ */
+export function argTargets(fn: Binding | undefined, index: number, key?: string): Binding[] | undefined {
+    const slots = fn?.slots;
+    if (!slots) {
+        // A binding with parameters but no slots predates them; read it flat.
+        const flat = fn?.params?.[index];
+        return flat ? [flat] : undefined;
+    }
+    let slot = slots[index];
+    if (!slot) {
+        const last = slots[slots.length - 1];
+        if (last?.rest && index >= slots.length - 1) slot = last;
+    }
+    if (!slot) return undefined;
+    if (key === undefined || !slot.keys) return slot.names;
+    return slot.keys[key] ?? (slot.restKey ? [slot.restKey] : []);
+}
+
 
 function feedOf(target: { name: string; file: string; line: number; start: number; call?: number }, inferred: boolean): Feed {
     const fed: Feed = { name: target.name, file: target.file, line: target.line, start: target.start };
@@ -957,6 +1020,7 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
             const entry = {
                 callee: foreignReceiver.imp, member: name, receiver: foreignReceiver,
                 argIndex: call.argIndex, id: call.id, fallback: [],
+                ...(call.key !== undefined && { key: call.key }),
             };
             results.deferredCallFeeds.push(entry);
             deferred.push({ entry, fallback: call.fallback });
@@ -965,7 +1029,7 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
         // Gap 25: `C.m(x)` with `C` imported. Same hand-off as an imported
         // function, keyed by the class's import and the method's name.
         if (importReceiver) {
-            const entry = { callee: importReceiver, member: name, argIndex: call.argIndex, id: call.id, fallback: [] };
+            const entry = { callee: importReceiver, member: name, argIndex: call.argIndex, id: call.id, fallback: [], ...(call.key !== undefined && { key: call.key }) };
             results.deferredCallFeeds.push(entry);
             deferred.push({ entry, fallback: call.fallback });
             trace("resolve", `call ${importReceiver.name}.${name}(arg ${call.argIndex}) -> imported class, resolved across files later`);
@@ -977,20 +1041,20 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
         // finds no parameter. The fallback is expanded below, once every
         // placeholder in this file has an answer.
         if (callee?.kind === "import") {
-            const entry = { callee, argIndex: call.argIndex, id: call.id, fallback: [] };
+            const entry = { callee, argIndex: call.argIndex, id: call.id, fallback: [], ...(call.key !== undefined && { key: call.key }) };
             results.deferredCallFeeds.push(entry);
             deferred.push({ entry, fallback: call.fallback });
             trace("resolve", `call ${name}(arg ${call.argIndex}) -> import, resolved across files later`);
             continue;
         }
-        const param = paramAt(callee?.params, call.argIndex);
-        answers.set(call.id, param
-            ? [{ ...feedOf(param, false), call: call.site.start }]
+        const params = argTargets(callee, call.argIndex, call.key);
+        answers.set(call.id, params
+            ? params.map((param) => ({ ...feedOf(param, false), call: call.site.start }))
             : call.storeTarget
                 ? [feedOf(call.storeTarget, false)]
                 : call.fallback.map((target) => feedOf(target, true)));
-        trace("resolve", param
-            ? `call ${name}(arg ${call.argIndex}) -> param ${param.name} at offset ${param.start}`
+        trace("resolve", params
+            ? `call ${name}(arg ${call.argIndex}${call.key ? `.${call.key}` : ""}) -> ${params.map((p) => p.name).join(", ") || "no parameter reads it"}`
             : `call ${name}(arg ${call.argIndex}) -> no parameter, passes through`);
     }
 
@@ -1441,8 +1505,11 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
         // needs to be separate from the stack list. 
         // Fill in the param list 
         const paramDeclarations: Binding[] = [];
+        const slots: ParamSlot[] = [];
         for (const param of node.params) {
+            const before = paramDeclarations.length;
             collectPatternNames(param, paramDeclarations, "param", "N/A");
+            slots.push(slotOf(param, paramDeclarations.slice(before)));
         }
         // `...rest` takes every argument from its position on (gap 25).
         const restNode = node.params[node.params.length - 1];
@@ -1469,6 +1536,7 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
         // if there is a funcBinding, set it to the filled paramDeclarations list.
         if (funcBinding) {
             funcBinding.params = paramDeclarations;
+            funcBinding.slots = slots;
         }
         trace("scope", `enter function ${node.id?.name ?? "(anonymous)"} — its parameters start this scope`, 1);
         // push the function now that params are filled in paramDeclarations
@@ -1616,7 +1684,29 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
                 // carries its own inferred mark, set when it is resolved.
                 currentFeedsInferred = false;
                 const arg = node.arguments[argIndex];
-                if (arg) walkVariables(arg, results, stack);   // guard: fewer args than params
+                if (arg?.type === "ObjectExpression") {
+                    // Gap 26: `f({ title: t, text: x })` — each property is its own
+                    // argument piece, so a destructured `{ title, text }` gets `t`
+                    // and `x` apart. A spread or computed key stays whole.
+                    for (const prop of arg.properties) {
+                        const key = prop.type === "Property" && !prop.computed
+                            ? (prop.key.type === "Identifier" ? prop.key.name
+                                : prop.key.type === "Literal" ? String(prop.key.value) : undefined)
+                            : undefined;
+                        if (key === undefined) {
+                            currentFeedTargets = [target];
+                            walkVariables(prop, results, stack);
+                            continue;
+                        }
+                        const piece = placeholder(calleeName, node.range[0]);
+                        pendingCalls.push({ site, argIndex, id: piece.start, fallback: save, key });
+                        currentFeedTargets = [piece];
+                        currentFeedsInferred = false;
+                        walkVariables((prop as TSESTree.Property).value, results, stack);
+                    }
+                } else if (arg) {
+                    walkVariables(arg, results, stack);   // guard: fewer args than params
+                }
                 currentFeedTargets = save;
                 currentFeedsInferred = saveInferred;
             }
@@ -1791,7 +1881,7 @@ function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): v
             if (typeName) methodBinding.typeName = typeName;
         }
         if (node.kind === "constructor" && methodBinding.methodOf !== undefined) {
-            constructorParams.set(methodBinding.methodOf, methodBinding.params ?? []);
+            constructorParams.set(methodBinding.methodOf, { params: methodBinding.params ?? [], slots: methodBinding.slots ?? [] });
         }
         return; // node.key is the declaration itself, nothing to resolve there.
     }
