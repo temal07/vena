@@ -1,7 +1,7 @@
 import { attachUse, collectVariables, paramAt, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
 import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
-import type { Binding, Graph, GraphEdge, Occurrence, Results, Use } from "./types";
+import type { Binding, ForeignReceiver, Graph, GraphEdge, Occurrence, Results, Use } from "./types";
 import { dirname, isAbsolute, resolve } from "path";
 
 type Feed = NonNullable<Use["feeds"]>[number];
@@ -365,22 +365,6 @@ function resolveExportedName(
 }
 
 /**
- * Gap 25: the method `member` of the class an import linked to, for `C.m(x)`
- * with `C` imported. Only the class's own method, and only when there is
- * exactly one: an inherited one would need the superclass followed into yet
- * another file, and two candidates (which overload signatures no longer
- * produce) can't be told apart. Either way the call stays unresolved — a
- * missing edge, never a wrong one.
- */
-function methodOfLinkedClass(cls: Binding, member: string, treeResults: Record<string, Results>): Binding | undefined {
-  if (cls.kind !== "class") return undefined;
-  const candidates = (treeResults[cls.file]?.declarations ?? []).filter(
-    (d) => d.kind === "function" && d.methodOf === cls.start && d.name === member,
-  );
-  return candidates.length === 1 ? candidates[0] : undefined;
-}
-
-/**
  * Analyzes all source files in the given project directory, building a comprehensive
  * data flow graph of declarations, uses, and flow connections (feeds/returns/edges).
  *
@@ -551,6 +535,11 @@ export async function analyse(projectDir: string): Promise<{
 
   /** Gap 16: placeholder node id → the parameter it turned out to mean. */
   const deferredFeedResolutions = new Map<string, Binding>();
+  /** Gap 20: placeholder node id → where an assignment's value goes besides
+   *  the field it writes — the enclosing targets, proven or not as they were. */
+  const aroundFeeds = new Map<string, Feed[]>();
+  /** Every import that linked, to the declaration it reached. */
+  const linkedImports = new Map<Binding, Binding>();
   // Every deferred argument's gap 18 pass-through, used when the import never
   // yields a parameter — a package, an unlinked import, or no parameter at
   // that position. Filled up front, so each skip below falls back to it.
@@ -598,31 +587,106 @@ export async function analyse(projectDir: string): Promise<{
         continue;
       }
       if (scored) imports.linked++;
+      linkedImports.set(binding, realDec);
 
       // Gap 16: this import is now linked, so any call site that deferred its
       // argument→parameter feed can be answered. Record the answer keyed by the
       // placeholder's file+start; the feed entries themselves are patched in one
       // pass below, because `use.feeds` holds copies rather than the placeholder.
+      // Method calls (`C.m(x)`, gap 25 and 20) wait for step 2a below: the
+      // class they reach can be one more import away.
       for (const d of fileResults.deferredCallFeeds) {
-        if (d.callee !== binding) continue;
-        // Gap 25: `C.m(x)` — the parameter is the class's method's, not the class's.
-        const target = d.member === undefined ? realDec : methodOfLinkedClass(realDec, d.member, treeResults);
-        const realParam = paramAt(target?.params, d.argIndex);
+        if (d.callee !== binding || d.member !== undefined) continue;
+        const realParam = paramAt(realDec.params, d.argIndex);
         if (!realParam) continue;
         // Set the key value pair HERE ("file.ts:-1": realParam (Binding))
         deferredFeedResolutions.set(nodeId(binding.file, d.id), realParam);
       }
 
-      // Gap 25: the method name in `C.m(x)` is a use of `m`, and carries the
-      // call's result on to wherever the call goes. With no such method it is
-      // dropped, as the engine drops an unresolved method name.
-      for (const d of fileResults.deferredMethodUses) {
-        if (d.receiver !== binding) continue;
-        const method = methodOfLinkedClass(realDec, d.member, treeResults);
-        if (method) attachUse(method, d.use, d.inReturnStatement, d.fn);
-      }
-
       realDec.uses.push(...binding.uses);
+    }
+  }
+
+  // Step 2a (gaps 20 and 25): calls and member accesses whose receiver's class
+  // is in another file, now that every import that can link has. Each lookup
+  // answers only when it is sure — one member of that name on that class — and
+  // anything else stays unresolved: a missing edge, never a wrong one.
+  /** The class `name` names in `file`: declared there, or imported into it. */
+  const classByName = (file: string, name: string): Binding | undefined => {
+    const found = treeResults[file]?.topLevel.get(name);
+    if (found?.kind === "class") return found;
+    const linked = found?.kind === "import" ? linkedImports.get(found) : undefined;
+    return linked?.kind === "class" ? linked : undefined;
+  };
+  /** The class's own member, else the nearest superclass's — across files,
+   *  since `extends` names a class declared or imported where it is written. */
+  const memberOfClass = (cls: Binding, name: string, test: (d: Binding) => boolean, seen = new Set<Binding>()): Binding | undefined => {
+    const own = (treeResults[cls.file]?.declarations ?? []).filter(
+      (d) => d.name === name && (d.methodOf === cls.start || d.fieldOf === cls.start) && test(d));
+    if (own.length > 0) return own.length === 1 ? own[0] : undefined;
+    if (!cls.superName || seen.has(cls)) return undefined;
+    seen.add(cls);
+    const parent = classByName(cls.file, cls.superName);
+    return parent ? memberOfClass(parent, name, test, seen) : undefined;
+  };
+  const fieldOfClass = (cls: Binding, name: string) => memberOfClass(cls, name, (d) => d.kind === "field");
+  const getterOfClass = (cls: Binding, name: string) => memberOfClass(cls, name, (d) => d.methodOf !== undefined && d.typeName !== undefined);
+  const methodOfClass = (cls: Binding, name: string) => memberOfClass(cls, name, (d) => d.kind === "function" && d.methodOf !== undefined);
+  /** The class a foreign receiver holds an instance of, following `path`. */
+  const classOfReceiver = (receiver: ForeignReceiver, path = receiver.path): Binding | undefined => {
+    const real = linkedImports.get(receiver.imp);
+    if (!real) return undefined;
+    let cls = receiver.kind === "typeImport"
+      ? (real.kind === "class" ? real : undefined)
+      : (real.typeName ? classByName(real.file, real.typeName) : undefined);
+    for (const step of path) {
+      if (!cls) return undefined;
+      const member = fieldOfClass(cls, step) ?? getterOfClass(cls, step);
+      cls = member?.typeName ? classByName(cls.file, member.typeName) : undefined;
+    }
+    return cls;
+  };
+  /** The class whose method a deferred call reaches: through a foreign
+   *  receiver, or an import named directly — a class (`C.m()`, static) or an
+   *  instance (`env.m()`). */
+  const calledClass = (imp: Binding, receiver?: ForeignReceiver): Binding | undefined => {
+    if (receiver) return classOfReceiver(receiver);
+    const real = linkedImports.get(imp);
+    if (real?.kind === "class") return real;
+    return real?.typeName ? classByName(real.file, real.typeName) : undefined;
+  };
+
+  for (const fileResults of Object.values(treeResults)) {
+    for (const d of fileResults.deferredCallFeeds) {
+      if (d.member === undefined) continue;
+      const cls = calledClass(d.callee, d.receiver);
+      const realParam = paramAt(cls && methodOfClass(cls, d.member)?.params, d.argIndex);
+      if (realParam) deferredFeedResolutions.set(nodeId(d.callee.file, d.id), realParam);
+    }
+    // The method name is a use of the method and carries the call's result on.
+    // With no such method it is dropped, as the engine drops one it can't resolve.
+    for (const d of fileResults.deferredMethodUses) {
+      const cls = calledClass(d.receiver, d.receiverRef);
+      const method = cls && methodOfClass(cls, d.member);
+      if (method) attachUse(method, d.use, d.inReturnStatement, d.fn);
+    }
+    // `o.x` read: the field, or the method when it isn't called.
+    for (const d of fileResults.deferredMemberReads) {
+      const cls = classOfReceiver(d.receiver);
+      const member = cls && (fieldOfClass(cls, d.member) ?? methodOfClass(cls, d.member));
+      if (member) attachUse(member, d.use, d.inReturnStatement, d.fn);
+    }
+    // `o.x = v` writes field `x`; `o.f[k] = v` writes through field `f`.
+    for (const d of fileResults.deferredMemberWrites) {
+      const key = nodeId(d.file, d.id);
+      const cls = d.member === undefined ? undefined : classOfReceiver(d.receiver);
+      let field = cls && fieldOfClass(cls, d.member!);
+      if (!field && d.receiver.path.length > 0) {
+        const holder = classOfReceiver(d.receiver, d.receiver.path.slice(0, -1));
+        field = holder && fieldOfClass(holder, d.receiver.path[d.receiver.path.length - 1]!);
+      }
+      if (field) deferredFeedResolutions.set(key, field);
+      aroundFeeds.set(key, d.around);
     }
   }
 
@@ -643,9 +707,12 @@ export async function analyse(projectDir: string): Promise<{
     if (fed.start >= 0) return [fed];
     const key = nodeId(fed.file, fed.start);
     const realParam = deferredFeedResolutions.get(key);
+    // Gap 20: an assignment's value also goes where the expression around it does.
+    const around = (aroundFeeds.get(key) ?? []).flatMap(expandDeferred);
     if (realParam) {
-      return [{ ...fed, name: realParam.name, file: realParam.file, line: realParam.line, start: realParam.start }];
+      return [{ ...fed, name: realParam.name, file: realParam.file, line: realParam.line, start: realParam.start }, ...around];
     }
+    if (aroundFeeds.has(key)) return around;
     const fallback = deferredFallbacks.get(key);
     if (!fallback) return [fed];
     return fallback.flatMap(expandDeferred).map((e) => ({ ...e, inferred: true }));

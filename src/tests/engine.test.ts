@@ -1802,3 +1802,89 @@ test("gap 20: copying a field between instances of one class draws no self-edge"
     await rm(dir, { recursive: true, force: true });
     expect(graph.edges.filter((e) => e.source === e.target)).toEqual([]);
 });
+
+// ==== Gap 20, across files: receivers whose class is imported ====
+
+// Outline annotates with imported classes everywhere: `share: Share`, with
+// Share in "@server/models". The class and its members live in the other file.
+test("gap 20: a field and a method of an imported class resolve through an annotation", async () => {
+    const edges = await crossFileEdges({
+        "models.ts": `export class Share { id: string; save(opts) { return opts } }`,
+        "main.ts": `import { Share } from "./models"; function f(share: Share, o) { const x = share.id; share.save(o); return x }`,
+    });
+    expect(edges).toEqual(expect.arrayContaining(["id -> x", "o -> opts"]));
+});
+
+test("gap 20: a type-only import of a class types a receiver too", async () => {
+    expect(await crossFileEdges({
+        "models.ts": `export class Share { id: string }`,
+        "main.ts": `import type { Share } from "./models"; function f(share: Share) { const x = share.id; return x }`,
+    })).toContain("id -> x");
+});
+
+test("gap 20: a write to an imported class's field feeds it", async () => {
+    const edges = await crossFileEdges({
+        "models.ts": `export class Share { id: string; tags: string[] = [] }`,
+        "main.ts": `import { Share } from "./models"; function f(share: Share, v, t) { share.id = v; share.tags[0] = t }`,
+    });
+    expect(edges).toEqual(expect.arrayContaining(["v -> id", "t -> tags"]));
+});
+
+// Outline's server/env.ts: `export default new Environment()`, read everywhere
+// as `env.REQUEST_TIMEOUT`.
+test("gap 20: a field of an imported instance resolves", async () => {
+    const edges = await crossFileEdges({
+        "env.ts": `export class Environment { REQUEST_TIMEOUT = 10; get(key) { return key } } export default new Environment();`,
+        "main.ts": `import env from "./env"; const k = "x"; const t = env.REQUEST_TIMEOUT; const v = env.get(k);`,
+    });
+    expect(edges).toEqual(expect.arrayContaining(["REQUEST_TIMEOUT -> t", "k -> key"]));
+});
+
+test("gap 20: an imported instance held in a variable resolves", async () => {
+    expect(await crossFileEdges({
+        "env.ts": `class Environment { TIMEOUT = 10 } const env = new Environment(); export default env;`,
+        "main.ts": `import env from "./env"; const t = env.TIMEOUT;`,
+    })).toContain("TIMEOUT -> t");
+});
+
+// The receiver's class is imported, and so is the class of the field it reads.
+test("gap 20: a chain of fields resolves across several files", async () => {
+    const edges = await crossFileEdges({
+        "req.ts": `export class Req { add(d) { return d } } export class Other { add(e) { return e } }`,
+        "ctx.ts": `import { Req } from "./req"; export class Ctx { r: Req }`,
+        "main.ts": `import { Ctx } from "./ctx"; function f(c: Ctx, x) { c.r.add(x) }`,
+    });
+    expect(edges).toContain("x -> d");
+    expect(edges).not.toContain("x -> e");
+});
+
+test("gap 20: an imported interface types no receiver", async () => {
+    const edges = await crossFileEdges({
+        "models.ts": `export interface I { id: string } export class A { id = "a" }`,
+        "main.ts": `import { I } from "./models"; function f(i: I) { const x = i.id; return x }`,
+    });
+    expect(edges).not.toContain("id -> x");
+});
+
+// Outline's models and stores inherit most members from a base class in
+// another file: `this.rootStore.policies.remove(id)` is Store's `remove`, and
+// a Sequelize model's `id` is declared on IdModel.
+test("gap 20: a member inherited from a superclass in another file resolves", async () => {
+    const edges = await crossFileEdges({
+        "base.ts": `export class Store { items = []; remove(id) { return id } }`,
+        "policies.ts": `import { Store } from "./base"; export class PoliciesStore extends Store { extra = 1 }`,
+        "main.ts": `import { PoliciesStore } from "./policies"; function f(p: PoliciesStore, x) { p.remove(x); const all = p.items; return all }`,
+    });
+    expect(edges).toEqual(expect.arrayContaining(["x -> id", "items -> all"]));
+});
+
+// The subclass's own member wins over the inherited one.
+test("gap 20: a subclass's own member shadows the inherited one across files", async () => {
+    const edges = await crossFileEdges({
+        "base.ts": `export class Store { remove(id) { return id } }`,
+        "policies.ts": `import { Store } from "./base"; export class PoliciesStore extends Store { remove(key) { return key } }`,
+        "main.ts": `import { PoliciesStore } from "./policies"; function f(p: PoliciesStore, x) { p.remove(x) }`,
+    });
+    expect(edges).toContain("x -> key");
+    expect(edges).not.toContain("x -> id");
+});
