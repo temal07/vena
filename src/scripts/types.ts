@@ -192,6 +192,13 @@ export interface Use {
         call?: number;
         /** What arrives at the target; see FlowShape. Absent means `same`. */
         shape?: FlowShape;
+        /** `contained` under this property of the target (`{ body: data }`). */
+        into?: string;
+        /** `part`: this property of the source (`share.id`). */
+        from?: string;
+        /** `computed` or `result`: the source range of the expression that
+         *  lands — shown in traces as the change itself. */
+        change?: [number, number];
     }[];
     /** This use is the callee of a call (`foo` in `foo(x)`, `m` in `o.m(x)`):
      *  the start offset of that call. With `feeds[].call` it identifies one call
@@ -392,6 +399,12 @@ export type Occurrence = {
     resultOf?: number;
     /** What arrives at the target from this use; absent means `same`. */
     shape?: FlowShape;
+    /** The value lands under this property of the target. */
+    into?: string;
+    /** The target receives this property of the source. */
+    from?: string;
+    /** The expression that computes what arrives, as source text. */
+    change?: string;
 };
 
 /** A data-flow edge: some use of `source` fed `target` (a variable

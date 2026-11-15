@@ -1,4 +1,4 @@
-import { argShape, argTargets, attachUse, collectVariables, withShape, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
+import { argLanding, argTargets, attachUse, carryLanding, collectVariables, landed, withShape, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
 import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
 import type { Binding, ForeignReceiver, Graph, GraphEdge, Occurrence, Results, Use } from "./types";
@@ -421,6 +421,12 @@ export async function analyse(projectDir: string): Promise<{
   const fileLines: Record<string, string[]> = {};
 
   /** The source line (trimmed, truncated) at `file:line`, for edge-click display. */
+  /** Step 3: the expression that changes a value, as one short line of source. */
+  function changeText(file: string, [from, to]: [number, number]): string {
+    const text = (fileTexts[file] ?? "").slice(from, to).replace(/\s+/g, " ").trim();
+    return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+  }
+
   function codeAt(file: string, line: number): string {
     const lines = (fileLines[file] ??= fileTexts[file]?.split("\n") ?? []);
     const text = lines[line - 1]?.trim() ?? "";
@@ -537,8 +543,9 @@ export async function analyse(projectDir: string): Promise<{
    *  several for a whole object passed to a destructured one (gap 26), none
    *  for a property the callee doesn't read. */
   const deferredFeedResolutions = new Map<string, Binding[]>();
-  /** What arrives at those parameters, when it isn't the argument itself. */
-  const deferredShapes = new Map<string, NonNullable<Feed["shape"]>>();
+  /** The function whose parameters those are, and the call's argument
+   *  position and property — how the argument arrives (argLanding). */
+  const deferredLandings = new Map<string, { fn: Binding; argIndex: number; key?: string }>();
   /** Gap 20: placeholder node id → where an assignment's value goes besides
    *  the field it writes — the enclosing targets, proven or not as they were. */
   const aroundFeeds = new Map<string, Feed[]>();
@@ -605,8 +612,7 @@ export async function analyse(projectDir: string): Promise<{
         if (!realParams) continue;
         // Set the key value pair HERE ("file.ts:-1": the parameters it reaches)
         deferredFeedResolutions.set(nodeId(binding.file, d.id), realParams);
-        const arrives = argShape(realDec, d.argIndex, d.key);
-        if (arrives) deferredShapes.set(nodeId(binding.file, d.id), arrives);
+        deferredLandings.set(nodeId(binding.file, d.id), { fn: realDec, argIndex: d.argIndex, key: d.key });
       }
 
       realDec.uses.push(...binding.uses);
@@ -669,8 +675,7 @@ export async function analyse(projectDir: string): Promise<{
       const method = cls && methodOfClass(cls, d.member);
       const realParams = argTargets(method, d.argIndex, d.key);
       if (realParams) deferredFeedResolutions.set(nodeId(d.callee.file, d.id), realParams);
-      const arrives = argShape(method, d.argIndex, d.key);
-      if (realParams && arrives) deferredShapes.set(nodeId(d.callee.file, d.id), arrives);
+      if (realParams && method) deferredLandings.set(nodeId(d.callee.file, d.id), { fn: method, argIndex: d.argIndex, key: d.key });
     }
     // The method name is a use of the method and carries the call's result on.
     // With no such method it is dropped, as the engine drops one it can't resolve.
@@ -719,16 +724,19 @@ export async function analyse(projectDir: string): Promise<{
     // Gap 20: an assignment's value also goes where the expression around it does.
     const around = (aroundFeeds.get(key) ?? []).flatMap(expandDeferred);
     if (realParams) {
-      const arrives = deferredShapes.get(key);
+      const how = deferredLandings.get(key);
       return [
-        ...realParams.map((p) => withShape({ ...fed, name: p.name, file: p.file, line: p.line, start: p.start }, arrives)),
-        ...around.map((e) => withShape(e, fed.shape)),
+        ...realParams.map((p) => {
+          const onto = { ...fed, name: p.name, file: p.file, line: p.line, start: p.start };
+          return how ? carryLanding(landed(onto, argLanding(how.fn, how.argIndex, how.key, p)), fed) : onto;
+        }),
+        ...around.map((e) => carryLanding(withShape(e, fed.shape), fed)),
       ];
     }
-    if (aroundFeeds.has(key)) return around.map((e) => withShape(e, fed.shape));
+    if (aroundFeeds.has(key)) return around.map((e) => carryLanding(withShape(e, fed.shape), fed));
     const fallback = deferredFallbacks.get(key);
     if (!fallback) return [fed];
-    return fallback.flatMap(expandDeferred).map((e) => ({ ...withShape(e, fed.shape), inferred: true }));
+    return fallback.flatMap(expandDeferred).map((e) => ({ ...carryLanding(withShape(e, fed.shape), fed), inferred: true }));
   };
 
   for (const fileResults of Object.values(treeResults)) {
@@ -801,6 +809,9 @@ export async function analyse(projectDir: string): Promise<{
         if (fed.call !== undefined) occurrence.argOf = fed.call;
         if (use.call !== undefined) occurrence.resultOf = use.call;
         if (fed.shape && fed.shape !== "same") occurrence.shape = fed.shape;
+        if (fed.into !== undefined) occurrence.into = fed.into;
+        if (fed.from !== undefined) occurrence.from = fed.from;
+        if (fed.change) occurrence.change = changeText(use.file, fed.change);
         edge.occurrences.push(occurrence);
         allInferred.set(key, (allInferred.get(key) ?? true) && fed.inferred === true);
       }
