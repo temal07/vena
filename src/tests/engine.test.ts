@@ -2121,3 +2121,43 @@ test("shapes: passing through an unresolved call is computed", () => {
     expect(feedsWithShapes(`const u = "x"; const host = new URL(u).hostname;`)).toContain("~u -[computed]-> host");
     expect(feedsWithShapes(`const t = 1; const capped = Math.min(t, 10);`)).toContain("~t -[computed]-> capped");
 });
+
+// ==== Parameters typed by the function type they're declared as ====
+
+// Hono's mount(): `const handler: MiddlewareHandler = async (c, next) => { … c.req.raw … }`.
+// `c` has no annotation of its own; its type comes from `MiddlewareHandler`,
+// declared as `(c: Context, next: Next) => …`. Without it `c.req.raw` resolved
+// to nothing, and the trace never showed the request reaching mount().
+const CTX = `class Req { raw = 1 } class Other { raw = 2 } class Ctx { req = new Req() }`;
+
+test("context types: a function declared as a function type takes its parameter types", () => {
+    expect(feedsWithMarks(`${CTX} type Handler = (c: Ctx, next: any) => any; const h: Handler = async (c, next) => { const r = c.req.raw; return r };`))
+        .toContain("raw -> r");
+});
+
+test("context types: a function returned where a function type is declared takes its parameter types", () => {
+    expect(feedsWithMarks(`${CTX} type Handler = (c: Ctx) => any; const mw = (): Handler => { return async function (c) { const r = c.req.raw; return r } };`))
+        .toContain("raw -> r");
+    expect(feedsWithMarks(`${CTX} type Handler = (c: Ctx) => any; const mw = (): Handler => async (c) => { const r = c.req.raw; return r };`))
+        .toContain("raw -> r");
+});
+
+test("context types: a parameter's own annotation wins", () => {
+    const edges = feedsWithMarks(`class Req { raw = 1 } class Other { own = 2 } class Ctx { req = new Req() } type Handler = (c: Ctx) => any; const h: Handler = (c: Other) => { const a = c.own; const b = c.req; return a };`);
+    expect(edges).toContain("own -> a");
+    expect(edges).not.toContain("req -> b");
+});
+
+test("context types: a type that isn't a function type gives nothing", () => {
+    const edges = feedsWithMarks(`${CTX} type NotFn = Ctx; const h: NotFn = (c) => { const r = c.req.raw; return r };`);
+    expect(edges).not.toContain("raw -> r");
+});
+
+test("context types: the function type and the class can be in other files", async () => {
+    const edges = await crossFileEdges({
+        "ctx.ts": `export class Req { raw = 1 } export class Ctx { req = new Req() }`,
+        "types.ts": `import type { Ctx } from "./ctx"; export type Handler = (c: Ctx, next: any) => Promise<void>;`,
+        "main.ts": `import type { Handler } from "./types"; const h: Handler = async (c, next) => { const r = c.req.raw; return r };`,
+    });
+    expect(edges).toContain("raw -> r");
+});
