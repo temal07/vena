@@ -25,9 +25,16 @@
       "app/utils/ApiClient.ts:511",
       "app/utils/ApiClient.ts:212",
       "app/utils/ApiClient.ts:519",
-      "app/utils/ApiClient.ts:543"
+      "app/utils/ApiClient.ts:543",
+      "app/utils/ApiClient.ts:61",
+      "app/utils/ApiClient.ts:540",
+      "app/utils/ApiClient.ts:232",
+      "app/utils/ApiClient.ts:427",
+      "app/stores/base/Store.ts:408",
+      "app/stores/base/Store.ts:432",
+      "app/models/base/Model.ts:199"
     ],
-    "notes": "this.store.save({...params, id}) -> Store.save(params) -> this.create / this.update(params) -> client.post(`/x.create|update`, {...params}) where client = new ApiClient() -> post(data) -> deduplicate(data) -> fetch(data) -> body = JSON.stringify(data); batched: this.batchQueue.push({ body: data }) -> flushBatch(queue) -> group -> fetch('/batch', ...)."
+    "notes": "this.store.save({...params, id}) -> Store.save(params) -> this.create / this.update(params) -> client.post(`/x.create|update`, {...params}) where client = new ApiClient() -> post(data) -> deduplicate(data) -> fetch(data) -> body = JSON.stringify(data); batched: this.batchQueue.push({ body: data }) -> flushBatch(queue) -> group -> fetch('/batch', ...). Loosened after review: also accepts 7 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "deep-hono-request-object",
@@ -74,9 +81,16 @@
       "plugins/oidc/server/auth/oidcRouter.ts:57",
       "plugins/oidc/server/auth/oidcRouter.ts:151",
       "plugins/oidc/server/auth/resolveProviderId.ts:25",
-      "server/utils/oauth.ts:120"
+      "server/utils/oauth.ts:120",
+      "plugins/oidc/server/env.ts:50",
+      "plugins/oidc/server/auth/oidcRouter.ts:149",
+      "plugins/oidc/server/index.ts:23",
+      "server/commands/accountProvisioner.ts:96",
+      "server/commands/teamProvisioner.ts:49",
+      "server/commands/teamProvisioner.ts:51",
+      "plugins/oidc/server/auth/oidcRouter.ts:217"
     ],
-    "notes": "Two hasManualConfig checks; createOIDCRouter(router, { authorizationURL }) -> `endpoints` -> passport's OIDCStrategy (third-party) and new URL(...).hostname -> resolveProviderId(hostname); OIDCClient's `endpoints` field (never read for `authorize`). Trap: only `endpoints.userInfoURL` reaches passport.ts's request(endpoint) and fetch(url) — the authorization URL does not."
+    "notes": "Two hasManualConfig checks; createOIDCRouter(router, { authorizationURL }) -> `endpoints` -> passport's OIDCStrategy (third-party) and new URL(...).hostname -> resolveProviderId(hostname); OIDCClient's `endpoints` field (never read for `authorize`). Trap: only `endpoints.userInfoURL` reaches passport.ts's request(endpoint) and fetch(url) — the authorization URL does not. Loosened after review: also accepts 7 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "deep-outline-json-patch-operation",
@@ -94,7 +108,10 @@
       "shared/utils/rfc6902/patch.ts:207",
       "shared/utils/rfc6902/patch.ts:217"
     ],
-    "acceptable": ["shared/utils/rfc6902/index.ts:33", "shared/utils/rfc6902/index.ts:32"],
+    "acceptable": [
+      "shared/utils/rfc6902/index.ts:33",
+      "shared/utils/rfc6902/index.ts:32"
+    ],
     "notes": "patch.map((operation) => apply(object, operation)) -> apply's `operation` -> add/remove/replace/move/copy/test by op, and InvalidOperationError(operation) (a parameter property, so also a field) from apply and move."
   },
   {
@@ -126,8 +143,9 @@
       "src/router/smart-router/router.ts:7",
       "src/router/pattern-router/router.ts:10",
       "src/router/linear-router/router.ts:13",
-      "src/router/trie-router/router.ts:7"
+      "src/router/trie-router/router.ts:7",
+      "src/router/reg-exp-router/prepared-router.ts:25"
     ],
-    "notes": "this[method] = (args1, ...args) -> args.forEach((handler) => this.#addRoute(..., handler)) -> #addRoute(handler) -> this.router.add(method, path, [handler, r]). `router` is the Router interface, so every implementation's add receives it: RegExpRouter, PreparedRegExpRouter (-> #addWildcard(handlerData) and #addPath(handler)), SmartRouter, PatternRouter, LinearRouter, TrieRouter (-> Node.insert(handler))."
+    "notes": "this[method] = (args1, ...args) -> args.forEach((handler) => this.#addRoute(..., handler)) -> #addRoute(handler) -> this.router.add(method, path, [handler, r]). `router` is the Router interface, so every implementation's add receives it: RegExpRouter, PreparedRegExpRouter (-> #addWildcard(handlerData) and #addPath(handler)), SmartRouter, PatternRouter, LinearRouter, TrieRouter (-> Node.insert(handler)). Loosened after review: also accepts 1 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   }
 ]

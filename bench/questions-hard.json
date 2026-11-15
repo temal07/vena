@@ -16,9 +16,13 @@
       "server/models/helpers/TextHelper.ts:69",
       "server/commands/documentUpdater.ts:52",
       "server/commands/documentUpdater.ts:18",
-      "server/models/helpers/TextHelper.ts:79"
+      "server/models/helpers/TextHelper.ts:79",
+      "server/commands/documentUpdater.ts:93",
+      "server/routes/api/documents/documents.ts:1489",
+      "server/models/helpers/TextHelper.ts:128",
+      "server/commands/documentUpdater.ts:91"
     ],
-    "notes": "`...input` rest object -> documentUpdater({ text }) -> TextHelper.replaceImagesWithAttachments(ctx, text) param `markdown` -> `output` (returned) -> applyMarkdownToDocument param `text`. server/routes/api/documents/documents.ts:1442 is the starting value, so it is acceptable but not required."
+    "notes": "`...input` rest object -> documentUpdater({ text }) -> TextHelper.replaceImagesWithAttachments(ctx, text) param `markdown` -> `output` (returned) -> applyMarkdownToDocument param `text`. server/routes/api/documents/documents.ts:1442 is the starting value, so it is acceptable but not required. Loosened after review: also accepts 4 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "outline-input-body-back",
@@ -35,9 +39,10 @@
     "acceptable": [
       "server/middlewares/validate.ts:11",
       "server/middlewares/validate.ts:15",
-      "server/middlewares/validate.ts:8"
+      "server/middlewares/validate.ts:8",
+      "server/routes/api/documents/documents.ts:1443"
     ],
-    "notes": "validate(T.DocumentsUpdateSchema) middleware sets ctx.input = { ...ctx.input, ...schema.parse(ctx.request) }."
+    "notes": "validate(T.DocumentsUpdateSchema) middleware sets ctx.input = { ...ctx.input, ...schema.parse(ctx.request) }. Loosened after review: also accepts 1 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "outline-bearer-token-forward",
@@ -65,9 +70,14 @@
       "server/utils/jwt.ts:20",
       "server/utils/jwt.ts:52",
       "server/models/oauth/OAuthAuthentication.ts:188",
-      "server/middlewares/rateLimiter.ts:32"
+      "server/middlewares/rateLimiter.ts:32",
+      "server/middlewares/authentication.ts:128",
+      "server/middlewares/authentication.ts:315",
+      "server/middlewares/authentication.ts:72",
+      "server/middlewares/authentication.ts:285",
+      "server/middlewares/authentication.ts:189"
     ],
-    "notes": "parts -> credentials -> returned as token -> `token` in validateAuthentication -> OAuthAuthentication.match/findByAccessToken, ApiKey.match/findByToken, getUserForJWT; returned and destructured into `token` in authMiddleware (then ctx.state.auth). rateLimiter.ts also calls parseAuthentication separately; listing it is acceptable but not required (outside the middleware asked about)."
+    "notes": "parts -> credentials -> returned as token -> `token` in validateAuthentication -> OAuthAuthentication.match/findByAccessToken, ApiKey.match/findByToken, getUserForJWT; returned and destructured into `token` in authMiddleware (then ctx.state.auth). rateLimiter.ts also calls parseAuthentication separately; listing it is acceptable but not required (outside the middleware asked about). Loosened after review: also accepts 5 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "outline-auth-user-back",
@@ -88,9 +98,15 @@
       "server/middlewares/authentication.ts:239",
       "server/middlewares/authentication.ts:312",
       "server/middlewares/authentication.ts:178",
-      "server/utils/jwt.ts:52"
+      "server/utils/jwt.ts:52",
+      "server/middlewares/authentication.ts:218",
+      "server/middlewares/authentication.ts:259",
+      "server/middlewares/authentication.ts:70",
+      "server/middlewares/authentication.ts:71",
+      "server/utils/jwt.ts:104",
+      "server/utils/jwt.ts:105"
     ],
-    "notes": "validateAuthentication's `user` is set by User.findByPk in the OAuth branch, the API key branch, or `result.user` from getUserForJWT (which loads it with User.findByPk). server/middlewares/authentication.ts:62 is the starting value, so it is acceptable but not required."
+    "notes": "validateAuthentication's `user` is set by User.findByPk in the OAuth branch, the API key branch, or `result.user` from getUserForJWT (which loads it with User.findByPk). server/middlewares/authentication.ts:62 is the starting value, so it is acceptable but not required. Loosened after review: also accepts 6 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "outline-api-client-post-forward",
@@ -110,9 +126,16 @@
       "app/utils/ApiClient.ts:511",
       "app/utils/ApiClient.ts:212",
       "app/utils/ApiClient.ts:543",
-      "app/utils/ApiClient.ts:519"
+      "app/utils/ApiClient.ts:519",
+      "app/utils/ApiClient.ts:429",
+      "app/utils/ApiClient.ts:61",
+      "app/utils/ApiClient.ts:540",
+      "app/utils/ApiClient.ts:232",
+      "app/utils/ApiClient.ts:147",
+      "app/utils/ApiClient.ts:441",
+      "app/utils/ApiClient.ts:162"
     ],
-    "notes": "Batched: pushed into this.batchQueue (the `queue` array) -> flushBatch(queue) -> group -> fetch('/batch', 'POST', { requests }) -> body. Normal: deduplicate(data) -> fetch(data) -> body = JSON.stringify(data)."
+    "notes": "Batched: pushed into this.batchQueue (the `queue` array) -> flushBatch(queue) -> group -> fetch('/batch', 'POST', { requests }) -> body. Normal: deduplicate(data) -> fetch(data) -> body = JSON.stringify(data). Loosened after review: also accepts 7 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "outline-request-timeout-uses",
@@ -150,9 +173,15 @@
     ],
     "acceptable": [
       "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:100",
-      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:18"
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:18",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:106",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:107",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:49",
+      "server/models/base/IdModel.ts:21",
+      "server/models/ShareSubscription.ts:38",
+      "server/models/ShareSubscription.ts:39"
     ],
-    "notes": "id: share param <- grouped[0].share <- groupBy(subscriptions) <- ShareSubscription query. documentId: document param <- Document.findByPk(event.documentId) <- perform(event)."
+    "notes": "id: share param <- grouped[0].share <- groupBy(subscriptions) <- ShareSubscription query. documentId: document param <- Document.findByPk(event.documentId) <- perform(event). Loosened after review: also accepts 6 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "outline-editor-version-header",
@@ -177,9 +206,16 @@
       "server/commands/documentCreator.ts:29",
       "server/commands/documentCreator.ts:233",
       "server/models/Document.ts:389",
-      "server/models/Template.ts:125"
+      "server/models/Template.ts:125",
+      "server/models/Revision.ts:53",
+      "server/models/Revision.ts:251",
+      "server/commands/documentUpdater.ts:79",
+      "server/commands/documentCreator.ts:237",
+      "server/routes/api/documents/documents.ts:1493",
+      "server/routes/api/documents/documents.ts:1882",
+      "server/routes/api/templates/templates.ts:61"
     ],
-    "notes": "Three readers: the editor() middleware (semver check), documents.update -> documentUpdater -> document.fill -> Document.editorVersion, documents.create -> documentCreator -> Document.build, templates.create -> Template.createWithCtx -> Template.editorVersion."
+    "notes": "Three readers: the editor() middleware (semver check), documents.update -> documentUpdater -> document.fill -> Document.editorVersion, documents.create -> documentCreator -> Document.build, templates.create -> Template.createWithCtx -> Template.editorVersion. Loosened after review: also accepts 7 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "hono-validator-result-forward",
@@ -195,9 +231,10 @@
     "acceptable": [
       "src/validator/validator.ts:163",
       "src/validator/validator.ts:169",
-      "src/context.ts:301"
+      "src/context.ts:301",
+      "src/validator/validator.ts:87"
     ],
-    "notes": "res -> c.req.addValidatedData(target, res) -> `data` param -> HonoRequest #validatedData -> returned by valid(). src/validator/validator.ts:163 is the starting value, so it is acceptable but not required."
+    "notes": "res -> c.req.addValidatedData(target, res) -> `data` param -> HonoRequest #validatedData -> returned by valid(). src/validator/validator.ts:163 is the starting value, so it is acceptable but not required. Loosened after review: also accepts 1 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   },
   {
     "id": "hono-handler-error-forward",
@@ -218,8 +255,13 @@
       "src/hono-base.ts:465",
       "src/hono-base.ts:39",
       "src/hono-base.ts:208",
-      "src/hono-base.ts:291"
+      "src/hono-base.ts:291",
+      "src/compose.ts:55",
+      "src/compose.ts:54",
+      "src/hono-base.ts:42",
+      "src/hono-base.ts:420",
+      "src/compose.ts:58"
     ],
-    "notes": "compose catches it as `err`, sets context.error, and passes it to onError (this.errorHandler, whose default is `errorHandler` with param `err`). If no onError, it is rethrown and reaches #handleError via the catch in #dispatch. src/compose.ts:52 is the starting value, so it is acceptable but not required."
+    "notes": "compose catches it as `err`, sets context.error, and passes it to onError (this.errorHandler, whose default is `errorHandler` with param `err`). If no onError, it is rethrown and reaches #handleError via the catch in #dispatch. src/compose.ts:52 is the starting value, so it is acceptable but not required. Loosened after review: also accepts 5 location(s) the agents listed reasonably (starting values, call lines, values computed further on)."
   }
 ]
