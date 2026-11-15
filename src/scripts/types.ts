@@ -55,6 +55,16 @@ export type Kind = "function" |
  * inside it; `rest` marks a trailing `...args`, which takes every argument
  * from its position on.
  */
+/**
+ * What arrives at a target, not only that something does. Absent or `same`:
+ * the value itself. `part`: one property or element of it (`share.id`).
+ * `contained`: it, inside an object or array (`{ body: data }`). `result`: the
+ * result of calling it (`make()`). `computed`: something new computed from it
+ * (`title.trim()`, `a + 1`, a template string). Listed from weakest to
+ * strongest; nested changes keep the strongest.
+ */
+export type FlowShape = "same" | "part" | "contained" | "result" | "computed";
+
 export type ParamSlot = {
     names: Binding[];
     keys?: Record<string, Binding[]>;
@@ -180,6 +190,15 @@ export interface Use {
         /** This use is an argument and the target is the parameter it lands
          *  in: the start offset of that call. */
         call?: number;
+        /** What arrives at the target; see FlowShape. Absent means `same`. */
+        shape?: FlowShape;
+        /** `contained` under this property of the target (`{ body: data }`). */
+        into?: string;
+        /** `part`: this property of the source (`share.id`). */
+        from?: string;
+        /** `computed` or `result`: the source range of the expression that
+         *  lands — shown in traces as the change itself. */
+        change?: [number, number];
     }[];
     /** This use is the callee of a call (`foo` in `foo(x)`, `m` in `o.m(x)`):
      *  the start offset of that call. With `feeds[].call` it identifies one call
@@ -378,6 +397,14 @@ export type Occurrence = {
      *  the edge carries that call's result out. query.ts pairs the two, so a
      *  value that went in through one call comes back out only through it. */
     resultOf?: number;
+    /** What arrives at the target from this use; absent means `same`. */
+    shape?: FlowShape;
+    /** The value lands under this property of the target. */
+    into?: string;
+    /** The target receives this property of the source. */
+    from?: string;
+    /** The expression that computes what arrives, as source text. */
+    change?: string;
 };
 
 /** A data-flow edge: some use of `source` fed `target` (a variable
@@ -393,6 +420,9 @@ export type GraphEdge = {
      *  value passed through an unresolved callee. Absent means the edge is
      *  backed by at least one proven flow. See gap 18. */
     inferred?: boolean;
+    /** What arrives at the target, when every occurrence agrees and it isn't
+     *  the value itself. Mixed edges leave it to their occurrences. */
+    shape?: FlowShape;
 };
 
 export type Graph = {

@@ -44,14 +44,17 @@
  * turns the answer into a guaranteed subset of the truth instead of a guess.
  */
 
-import type { Binding } from "./types";
+import type { Binding, FlowShape } from "./types";
 import { relative } from "path";
 
 // Mirrors the shapes flow.ts serializes — kept local because they describe
 // the on-disk artifact, not the in-memory analysis model in types.ts.
 export type GraphNode = Binding & { id: string };
-export type Occurrence = { file: string; line: number; code: string; argOf?: number; resultOf?: number };
-export type GraphEdge = { source: string; target: string; occurrences: Occurrence[]; inferred?: boolean };
+export type Occurrence = {
+    file: string; line: number; code: string; argOf?: number; resultOf?: number;
+    shape?: FlowShape; into?: string; from?: string; change?: string;
+};
+export type GraphEdge = { source: string; target: string; occurrences: Occurrence[]; inferred?: boolean; shape?: FlowShape };
 export type Graph = { root: string; nodes: GraphNode[]; edges: GraphEdge[] };
 
 export type Direction = "forward" | "backward";
@@ -371,6 +374,13 @@ export function traverse(
         returnTo?: CallSites | "any",
         /** Backward: holding this function's result at these calls. */
         enteredBy?: CallSites,
+        /**
+         * The property of this node the value is under. Forward: what we
+         * follow was stored under it (`{ authorizationURL: x }`), so it leaves
+         * only through a read of that property or by the whole object moving
+         * on. Backward: we are asking where that property came from.
+         */
+        held?: string,
     ): void {
         // Checked before emitting rather than after, so `maxNodes` is a hard cap
         // on lines produced and not merely on lines expanded.
@@ -386,6 +396,7 @@ export function traverse(
             context.map((entry) => `${entry.fn}@${keyOf(entry.sites)}`).join(";"),
             returnTo === "any" ? "*" : returnTo ? keyOf(returnTo) : "",
             enteredBy ? keyOf(enteredBy) : "",
+            held ?? "",
         ].join("|");
         if (visited.has(key)) {
             result.steps.push({ node, depth, note, revisited: true, inferred });
@@ -399,27 +410,79 @@ export function traverse(
             return;
         }
 
+        /**
+         * Which occurrences of an edge the value can travel by, given the
+         * property it is under, and the property it is under after. Grouped,
+         * since one edge's occurrences can disagree.
+         */
+        const byProperty = (edge: GraphEdge): { edge: GraphEdge; held?: string }[] => {
+            const groups = new Map<string, Occurrence[]>();
+            for (const o of edge.occurrences) {
+                let next: string | undefined;
+                if (direction === "forward") {
+                    if (held !== undefined) {
+                        // Another property read out: not ours.
+                        if (o.from !== undefined && o.from !== held) continue;
+                        // Ours read out: the value itself. Stored again inside
+                        // something else: deeper than we track, so coarse.
+                        next = o.from === held || o.into !== undefined ? undefined : held;
+                    } else {
+                        next = o.into;
+                    }
+                } else {
+                    if (held !== undefined) {
+                        // Something stored under another property: not where ours came from.
+                        if (o.into !== undefined && o.into !== held) continue;
+                        next = o.into === held || o.from !== undefined ? undefined : held;
+                    } else {
+                        next = o.from;
+                    }
+                }
+                const key = next ?? "";
+                (groups.get(key) ?? groups.set(key, []).get(key)!).push(o);
+            }
+            return [...groups].map(([key, occurrences]) => ({ edge: { ...edge, occurrences }, held: key === "" ? undefined : key }));
+        };
+
         const follow = (edge: GraphEdge, nextContext: Context) => {
+            for (const group of byProperty(edge)) followOne(group.edge, nextContext, group.held);
+        };
+
+        /** One hop's label: what arrives, which property, and what changed it. */
+        const tagsOf = (edge: GraphEdge): string => {
+            const tags = new Set<string>();
+            for (const o of edge.occurrences) {
+                const shape = o.shape ?? "same";
+                if (shape === "same") continue;
+                const key = shape === "contained" ? o.into : shape === "part" ? o.from : undefined;
+                tags.add(`${shape}${key !== undefined ? ` .${key}` : ""}${o.change ? `: ${o.change}` : ""}`);
+            }
+            return tags.size > 0 ? ` [${[...tags].join(" | ")}]` : "";
+        };
+
+        const followOne = (edge: GraphEdge, nextContext: Context, nextHeld: string | undefined) => {
             if (strict && edge.inferred) return;
             const next = index.byId.get(direction === "forward" ? edge.target : edge.source);
             if (!next) return;
             const at = edge.occurrences[0];
-            const label = at ? `${arrow} via \`${at.code}\` ` : `${arrow} `;
+            // What arrives by this hop — the value itself unlabelled.
+            const shaped = `${arrow}${tagsOf(edge)}`;
+            const label = at ? `${shaped} via \`${at.code}\` ` : `${shaped} `;
             if (direction === "forward") {
                 // An argument entering a parameter enters that call. The same
                 // edge can also hold a write inside the body, which doesn't.
                 const owner = next.kind === "param" ? index.ownerOf.get(next.id) : undefined;
                 const entering = owner ? sitesOf(edge, "argOf") : new Set<string>();
                 if (owner && entering.size > 0) {
-                    walk(next, depth + 1, label, edge.inferred === true, enter(nextContext, owner.id, entering));
+                    walk(next, depth + 1, label, edge.inferred === true, enter(nextContext, owner.id, entering), undefined, undefined, nextHeld);
                 }
                 if (entering.size === 0 || hasNonArgument(edge)) {
-                    walk(next, depth + 1, label, edge.inferred === true, nextContext);
+                    walk(next, depth + 1, label, edge.inferred === true, nextContext, undefined, undefined, nextHeld);
                 }
             } else {
                 const results = next.kind === "function" ? sitesOf(edge, "resultOf") : undefined;
                 walk(next, depth + 1, label, edge.inferred === true, nextContext,
-                    undefined, results && results.size > 0 ? results : undefined);
+                    undefined, results && results.size > 0 ? results : undefined, nextHeld);
             }
         };
 
@@ -476,7 +539,7 @@ export function traverse(
                     returned.direct === true;
                 if (!applies) continue;
                 const inCall = innermostCallTo(context, fn);
-                walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any");
+                walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, held);
             }
         } else if (node.kind === "function" && node.returns) {
             // Reached through a call's result: its returns are inside that call.
@@ -488,8 +551,8 @@ export function traverse(
                 // `return f(x)`: what came back is f's result at that call, so f
                 // is entered through it. `return v` (or an older graph): v itself.
                 const calls = returnedCalls(node, returned);
-                if (calls.size > 0) walk(next, depth + 1, "<- returns ", false, inner, undefined, calls);
-                if (calls.size === 0 || returned.direct || untold(returned)) walk(next, depth + 1, "<- returns ", false, inner);
+                if (calls.size > 0) walk(next, depth + 1, "<- returns ", false, inner, undefined, calls, held);
+                if (calls.size === 0 || returned.direct || untold(returned)) walk(next, depth + 1, "<- returns ", false, inner, undefined, undefined, held);
             }
         }
     }
@@ -533,7 +596,14 @@ const USAGE =
     `  --max N       maximum nodes printed (default ${DEFAULT_MAX})\n` +
     "\n" +
     "Output marked `~inferred` passed through a call vena could not resolve, so the\n" +
-    "hop is assumed rather than proven. `--strict` omits those.";
+    "hop is assumed rather than proven. `--strict` omits those.\n" +
+    "\n" +
+    "A hop says what arrives when it isn't the value itself: [part .p] property p\n" +
+    "of it, [contained .p] it, stored under property p of an object (or in an\n" +
+    "array), [result: f(x)] the result of calling it, [computed: x.trim()]\n" +
+    "something new computed from it — with the expression that computes it. A\n" +
+    "value stored under one property only continues through reads of that\n" +
+    "property, or with the whole object.";
 
 /** Flags carry a value or they don't; one set can't drive both cases. */
 const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s"]);
