@@ -1,0 +1,225 @@
+[
+  {
+    "id": "outline-update-text-forward",
+    "repo": "outline",
+    "direction": "forward",
+    "question": "In Outline's `documents.update` API route (server/routes/api/documents/documents.ts), follow the `text` field of the request body until it reaches DocumentHelper.applyMarkdownToDocument. List every variable and function parameter it passes through, including the one in applyMarkdownToDocument that receives it.",
+    "difficulty": "hard",
+    "required": [
+      "server/commands/documentUpdater.ts:57",
+      "server/models/helpers/TextHelper.ts:71",
+      "server/models/helpers/TextHelper.ts:78",
+      "server/models/helpers/DocumentHelper.tsx:598"
+    ],
+    "acceptable": [
+      "server/routes/api/documents/documents.ts:1442",
+      "server/models/helpers/TextHelper.ts:69",
+      "server/commands/documentUpdater.ts:52",
+      "server/commands/documentUpdater.ts:18",
+      "server/models/helpers/TextHelper.ts:79"
+    ],
+    "notes": "`...input` rest object -> documentUpdater({ text }) -> TextHelper.replaceImagesWithAttachments(ctx, text) param `markdown` -> `output` (returned) -> applyMarkdownToDocument param `text`. server/routes/api/documents/documents.ts:1442 is the starting value, so it is acceptable but not required."
+  },
+  {
+    "id": "outline-input-body-back",
+    "repo": "outline",
+    "direction": "back",
+    "question": "In Outline's `documents.update` API route handler, the request data is read from `ctx.input.body`. Where is `ctx.input` set, and from what? Report: the line where `ctx.input` is assigned, the parameter that supplies the schema used there, the line where that route passes its schema, and the schema's declaration.",
+    "difficulty": "hard",
+    "required": [
+      "server/middlewares/validate.ts:13",
+      "server/middlewares/validate.ts:9",
+      "server/routes/api/documents/documents.ts:1438",
+      "server/routes/api/documents/schema.ts:392"
+    ],
+    "acceptable": [
+      "server/middlewares/validate.ts:11",
+      "server/middlewares/validate.ts:15",
+      "server/middlewares/validate.ts:8"
+    ],
+    "notes": "validate(T.DocumentsUpdateSchema) middleware sets ctx.input = { ...ctx.input, ...schema.parse(ctx.request) }."
+  },
+  {
+    "id": "outline-bearer-token-forward",
+    "repo": "outline",
+    "direction": "forward",
+    "question": "In Outline's API authentication middleware (server/middlewares/authentication.ts), a bearer token is read from the Authorization header. Follow that token forward: list every variable and function parameter it passes through, including the parameter of each function that checks or looks it up. Go one level into those functions, not deeper.",
+    "difficulty": "hard",
+    "required": [
+      "server/middlewares/authentication.ts:120",
+      "server/middlewares/authentication.ts:124",
+      "server/middlewares/authentication.ts:178",
+      "server/middlewares/authentication.ts:62",
+      "server/models/oauth/OAuthAuthentication.ts:165",
+      "server/models/oauth/OAuthAuthentication.ts:189",
+      "server/models/ApiKey.ts:126",
+      "server/models/ApiKey.ts:138",
+      "server/utils/jwt.ts:49"
+    ],
+    "acceptable": [
+      "server/middlewares/authentication.ts:115",
+      "server/middlewares/authentication.ts:109",
+      "server/middlewares/authentication.ts:168",
+      "server/middlewares/authentication.ts:70",
+      "server/middlewares/authentication.ts:312",
+      "server/utils/jwt.ts:20",
+      "server/utils/jwt.ts:52",
+      "server/models/oauth/OAuthAuthentication.ts:188",
+      "server/middlewares/rateLimiter.ts:32"
+    ],
+    "notes": "parts -> credentials -> returned as token -> `token` in validateAuthentication -> OAuthAuthentication.match/findByAccessToken, ApiKey.match/findByToken, getUserForJWT; returned and destructured into `token` in authMiddleware (then ctx.state.auth). rateLimiter.ts also calls parseAuthentication separately; listing it is acceptable but not required (outside the middleware asked about)."
+  },
+  {
+    "id": "outline-auth-user-back",
+    "repo": "outline",
+    "direction": "back",
+    "question": "Outline's API authentication middleware (server/middlewares/authentication.ts) stores a `user` on ctx.state.auth. Where can that user object come from? Trace it back through every function that returns it, to each place the user is loaded from the database.",
+    "difficulty": "hard",
+    "required": [
+      "server/middlewares/authentication.ts:168",
+      "server/middlewares/authentication.ts:184",
+      "server/middlewares/authentication.ts:285",
+      "server/utils/jwt.ts:48",
+      "server/utils/jwt.ts:64"
+    ],
+    "acceptable": [
+      "server/middlewares/authentication.ts:62",
+      "server/middlewares/authentication.ts:198",
+      "server/middlewares/authentication.ts:239",
+      "server/middlewares/authentication.ts:312",
+      "server/middlewares/authentication.ts:178",
+      "server/utils/jwt.ts:52"
+    ],
+    "notes": "validateAuthentication's `user` is set by User.findByPk in the OAuth branch, the API key branch, or `result.user` from getUserForJWT (which loads it with User.findByPk). server/middlewares/authentication.ts:62 is the starting value, so it is acceptable but not required."
+  },
+  {
+    "id": "outline-api-client-post-forward",
+    "repo": "outline",
+    "direction": "forward",
+    "question": "In Outline's web app, ApiClient.post (app/utils/ApiClient.ts) takes a `data` argument. Follow it until it becomes the body of a network request, on every path: both the normal path and the batched path. List each variable, parameter and class field it passes through.",
+    "difficulty": "hard",
+    "required": [
+      "app/utils/ApiClient.ts:90|app/utils/ApiClient.ts:464",
+      "app/utils/ApiClient.ts:534",
+      "app/utils/ApiClient.ts:535",
+      "app/utils/ApiClient.ts:504",
+      "app/utils/ApiClient.ts:135",
+      "app/utils/ApiClient.ts:138"
+    ],
+    "acceptable": [
+      "app/utils/ApiClient.ts:511",
+      "app/utils/ApiClient.ts:212",
+      "app/utils/ApiClient.ts:543",
+      "app/utils/ApiClient.ts:519"
+    ],
+    "notes": "Batched: pushed into this.batchQueue (the `queue` array) -> flushBatch(queue) -> group -> fetch('/batch', 'POST', { requests }) -> body. Normal: deduplicate(data) -> fetch(data) -> body = JSON.stringify(data)."
+  },
+  {
+    "id": "outline-request-timeout-uses",
+    "repo": "outline",
+    "direction": "forward",
+    "question": "Outline's server config (server/env.ts) has a REQUEST_TIMEOUT setting. Where is it read, outside tests? For this question, report the line of each place it is read.",
+    "difficulty": "easy",
+    "required": [
+      "server/main.ts:181",
+      "server/models/helpers/TextHelper.ts:81",
+      "server/models/helpers/ProsemirrorHelper.tsx:1282",
+      "server/storage/database.ts:89",
+      "server/storage/database.ts:92"
+    ],
+    "acceptable": [
+      "server/models/helpers/TextHelper.ts:80",
+      "server/env.ts:342"
+    ],
+    "notes": "A control question: searching by name works well here, so Vena shouldn't be needed."
+  },
+  {
+    "id": "outline-share-task-ids-back",
+    "repo": "outline",
+    "direction": "back",
+    "question": "In ShareSubscriptionNotificationsTask (server/queues/tasks), loadPublicShare is called with an `id` and a `documentId`. Where do those two values come from? Trace each back to the task's perform() parameter or the database query that produced it.",
+    "difficulty": "hard",
+    "required": [
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:101",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:44",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:43",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:25",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:102",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:12",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:11"
+    ],
+    "acceptable": [
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:100",
+      "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:18"
+    ],
+    "notes": "id: share param <- grouped[0].share <- groupBy(subscriptions) <- ShareSubscription query. documentId: document param <- Document.findByPk(event.documentId) <- perform(event)."
+  },
+  {
+    "id": "outline-editor-version-header",
+    "repo": "outline",
+    "direction": "forward",
+    "question": "Outline clients send an `x-editor-version` request header. On the server (server/ and plugins/, excluding tests), find every place it is read and follow each value until it is stored on a model field or used in a version check. List the variables, function parameters and model fields it reaches.",
+    "difficulty": "hard",
+    "required": [
+      "server/routes/api/middlewares/editor.ts:13",
+      "server/routes/api/middlewares/editor.ts:16",
+      "server/routes/api/documents/documents.ts:1449",
+      "server/commands/documentUpdater.ts:58",
+      "server/models/Document.ts:390",
+      "server/routes/api/documents/documents.ts:1839",
+      "server/commands/documentCreator.ts:182",
+      "server/routes/api/templates/templates.ts:30",
+      "server/models/Template.ts:126"
+    ],
+    "acceptable": [
+      "server/commands/documentUpdater.ts:20",
+      "server/commands/documentUpdater.ts:52",
+      "server/commands/documentCreator.ts:29",
+      "server/commands/documentCreator.ts:233",
+      "server/models/Document.ts:389",
+      "server/models/Template.ts:125"
+    ],
+    "notes": "Three readers: the editor() middleware (semver check), documents.update -> documentUpdater -> document.fill -> Document.editorVersion, documents.create -> documentCreator -> Document.build, templates.create -> Template.createWithCtx -> Template.editorVersion."
+  },
+  {
+    "id": "hono-validator-result-forward",
+    "repo": "hono",
+    "direction": "forward",
+    "question": "In Hono's validator middleware (src/validator/validator.ts), the user's validation function returns a result. Where does that result go until a route handler can read it? List each variable, parameter and class field it passes through, and the method that returns it to the handler.",
+    "difficulty": "hard",
+    "required": [
+      "src/request.ts:344",
+      "src/request.ts:51",
+      "src/request.ts:357|src/request.ts:358|src/request.ts:356"
+    ],
+    "acceptable": [
+      "src/validator/validator.ts:163",
+      "src/validator/validator.ts:169",
+      "src/context.ts:301"
+    ],
+    "notes": "res -> c.req.addValidatedData(target, res) -> `data` param -> HonoRequest #validatedData -> returned by valid(). src/validator/validator.ts:163 is the starting value, so it is acceptable but not required."
+  },
+  {
+    "id": "hono-handler-error-forward",
+    "repo": "hono",
+    "direction": "forward",
+    "question": "In Hono's core (src/compose.ts, src/hono-base.ts, src/context.ts), when a route handler throws an error during a request that runs through compose, where does the error object go? List every variable, parameter and class field it reaches, including the default error handler's parameter.",
+    "difficulty": "hard",
+    "required": [
+      "src/context.ts:333",
+      "src/hono-base.ts:37"
+    ],
+    "acceptable": [
+      "src/compose.ts:52",
+      "src/compose.ts:17",
+      "src/hono-base.ts:418",
+      "src/hono-base.ts:481",
+      "src/hono-base.ts:455",
+      "src/hono-base.ts:465",
+      "src/hono-base.ts:39",
+      "src/hono-base.ts:208",
+      "src/hono-base.ts:291"
+    ],
+    "notes": "compose catches it as `err`, sets context.error, and passes it to onError (this.errorHandler, whose default is `errorHandler` with param `err`). If no onError, it is rethrown and reaches #handleError via the catch in #dispatch. src/compose.ts:52 is the starting value, so it is acceptable but not required."
+  }
+]

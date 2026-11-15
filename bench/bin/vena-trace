@@ -1,0 +1,3 @@
+#!/bin/sh
+# Wrapper so the agent can call the Vena query CLI as `vena-trace` during benchmark runs.
+exec bun "$(dirname "$0")/../../src/scripts/query.ts" "$@"
