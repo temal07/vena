@@ -214,6 +214,8 @@ function fileMatches(graph: Graph, node: GraphNode, spec: string): boolean {
  *   res              — any node named `res` (convenient, often ambiguous)
  *   compose.ts:38    — the node at that file and line
  *   compose.ts:res   — the node named `res` in that file
+ *   compose.ts:38:res — the node named `res` on that line, the form agents
+ *                      tend to write, and the one ambiguity hints print
  *
  * Split on the *last* colon so paths keep working, then let the right-hand side
  * decide: all digits means a line number, anything else means a name.
@@ -223,6 +225,11 @@ function fileMatches(graph: Graph, node: GraphNode, spec: string): boolean {
  * into an id arithmetically — resolution is a scan.
  */
 export function resolveTarget(graph: Graph, address: string): GraphNode[] {
+    const withName = lineAndName(address);
+    if (withName) {
+        return graph.nodes.filter((node) =>
+            node.line === withName.line && node.name === withName.name && fileMatches(graph, node, withName.file));
+    }
     const colon = address.lastIndexOf(":");
     if (colon === -1) return graph.nodes.filter((node) => node.name === address);
 
@@ -234,6 +241,60 @@ export function resolveTarget(graph: Graph, address: string): GraphNode[] {
         return graph.nodes.filter((node) => node.line === line && fileMatches(graph, node, filePart));
     }
     return graph.nodes.filter((node) => node.name === rest && fileMatches(graph, node, filePart));
+}
+
+/** `file:line:name`, split — or undefined for any other form. */
+function lineAndName(address: string): { file: string; line: number; name: string } | undefined {
+    const match = address.match(/^(.+):(\d+):([^:/]+)$/);
+    return match ? { file: match[1]!, line: Number(match[2]), name: match[3]! } : undefined;
+}
+
+/**
+ * For a `file:line:name` that matched nothing: the declaration of that name in
+ * that file closest to the line. An off-by-a-few line number is the usual
+ * mistake, and the name says what was meant.
+ */
+export function nearestNamed(graph: Graph, address: string): GraphNode | undefined {
+    const wanted = lineAndName(address);
+    if (!wanted) return undefined;
+    let best: GraphNode | undefined;
+    for (const node of graph.nodes) {
+        if (node.name !== wanted.name || !fileMatches(graph, node, wanted.file)) continue;
+        if (!best || Math.abs(node.line - wanted.line) < Math.abs(best.line - wanted.line)) best = node;
+    }
+    return best;
+}
+
+/** `fileMatches` for a path rather than a node. */
+function pathMatches(graph: Graph, file: string, spec: string): boolean {
+    if (file === spec) return true;
+    const rel = relative(graph.root, file);
+    return rel === spec || rel.endsWith(`/${spec}`);
+}
+
+/**
+ * For a `file:line` that declares nothing — `id: share.id,` inside a call,
+ * `user,` inside an object — what the line does instead. Agents point at the
+ * line where something happens, so this is what they ask about most.
+ *
+ *   through — every edge with an occurrence on that line: the flow that
+ *             passes through it. Forward starts from their targets, backward
+ *             from their sources.
+ *   used    — when nothing flows through: the declarations the line reads,
+ *             each traceable from where it was declared.
+ *
+ * Undefined when the address isn't `file:line`, or the line reads nothing.
+ */
+export function resolveLine(graph: Graph, address: string): { through: GraphEdge[]; used: GraphNode[] } | undefined {
+    const colon = address.lastIndexOf(":");
+    if (colon === -1 || !/^\d+$/.test(address.slice(colon + 1))) return undefined;
+    const filePart = address.slice(0, colon);
+    const line = Number(address.slice(colon + 1));
+    const onLine = (o: { file: string; line: number }) => o.line === line && pathMatches(graph, o.file, filePart);
+
+    const through = graph.edges.filter((edge) => edge.occurrences.some(onLine));
+    const used = through.length > 0 ? [] : graph.nodes.filter((node) => node.uses.some(onLine));
+    return through.length > 0 || used.length > 0 ? { through, used } : undefined;
 }
 
 /* ---------------------------------------------------------------- traversal */
@@ -524,8 +585,10 @@ const USAGE =
     "\n" +
     "Usage: vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]\n" +
     "  <target>      what to trace: file:line (`compose.ts:38`), file:name\n" +
-    "                (`compose.ts:res`), or a bare name (`res`). Ambiguous input\n" +
-    "                lists the matches with addresses you can paste back.\n" +
+    "                (`compose.ts:res`), file:line:name (`compose.ts:38:res`), or\n" +
+    "                a bare name (`res`). Ambiguous input lists the matches with\n" +
+    "                addresses you can paste back. A line that declares nothing\n" +
+    "                traces the flow through that line.\n" +
     "  [graph.json]  graph to read (default: ./graph.json, written by `vena`)\n" +
     "  --back        where did this value come from? (default: where does it go?)\n" +
     "  --strict      proven edges only — drop flow assumed through unresolved calls\n" +
@@ -635,10 +698,56 @@ async function main(): Promise<void> {
     }
 
     const starts = resolveTarget(graph, target);
+    const index = indexGraph(graph);
+    const options = {
+        direction: args.direction,
+        maxDepth: args.maxDepth,
+        maxNodes: args.maxNodes,
+        strict: args.strict,
+    };
+
+    // `file:line:name` with the line a little off: the name decides.
+    if (starts.length === 0) {
+        const nearest = nearestNamed(graph, target);
+        if (nearest) {
+            console.log(`vena-trace: no ${target}; tracing ${where(graph, nearest)}:${nearest.name}, the nearest \`${nearest.name}\` in that file.`);
+            console.log("");
+            starts.push(nearest);
+        }
+    }
 
     if (starts.length === 0) {
-        console.log(`vena-trace: nothing matching ${target} in ${graphPath}`);
-        process.exit(1);
+        // Nothing is declared on that line: trace what the line does instead.
+        const line = resolveLine(graph, target);
+        if (!line) {
+            console.log(`vena-trace: nothing matching ${target} in ${graphPath}`);
+            process.exit(1);
+        }
+        const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+        const backward = args.direction === "backward";
+        let from: GraphNode[];
+        if (line.through.length > 0) {
+            const through = args.strict ? line.through.filter((edge) => !edge.inferred) : line.through;
+            console.log(`vena-trace: nothing is declared on ${target}; it carries ${through.length} flow(s):`);
+            for (const edge of through) {
+                const source = byId.get(edge.source)!;
+                const dest = byId.get(edge.target)!;
+                console.log(`  ${source.name} (${where(graph, source)}) -> ${dest.name} (${where(graph, dest)})${edge.inferred ? " ~inferred" : ""}`);
+            }
+            // Forward from where the line sends values; backward from what it reads.
+            from = [...new Map(through.map((edge) => {
+                const node = byId.get(backward ? edge.source : edge.target)!;
+                return [node.id, node] as const;
+            })).values()];
+        } else {
+            console.log(`vena-trace: nothing is declared on ${target} and nothing flows through it; tracing the values it reads:`);
+            from = line.used;
+        }
+        for (const start of from) {
+            console.log("");
+            for (const text of formatTrace(graph, traverse(graph, index, start, options))) console.log(text);
+        }
+        return;
     }
 
     if (starts.length > 1) {
@@ -646,17 +755,11 @@ async function main(): Promise<void> {
         // message hands back addresses that can be pasted straight into a rerun.
         console.log(`vena-trace: ${starts.length} declarations match ${target}; tracing the first.`);
         console.log(`vena-trace: re-run with one of these to pick another:`);
-        for (const start of starts) console.log(`  ${where(graph, start)} [${start.kind}] ${start.name}`);
+        for (const start of starts) console.log(`  ${where(graph, start)}:${start.name} [${start.kind}]`);
         console.log("");
     }
 
-    const index = indexGraph(graph);
-    const result = traverse(graph, index, starts[0]!, {
-        direction: args.direction,
-        maxDepth: args.maxDepth,
-        maxNodes: args.maxNodes,
-        strict: args.strict,
-    });
+    const result = traverse(graph, index, starts[0]!, options);
 
     for (const line of formatTrace(graph, result)) console.log(line);
 }
