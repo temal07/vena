@@ -2060,3 +2060,64 @@ async function crossFileEdgesWithShapes(files: Record<string, string>): Promise<
     const byId = new Map(graph.nodes.map((n) => [n.id, n.name]));
     return graph.edges.map((e) => `${byId.get(e.source)} ${e.shape ? `-[${e.shape}]->` : "->"} ${byId.get(e.target)}`).sort();
 }
+
+// ==== Object properties: which part ====
+
+// `{ body: data }` puts `data` under `.body`; `share.id` takes `.id` out. The
+// property is recorded on the feed, so a trace can keep a value stored under
+// one property from leaking out through a read of another (vena-trace).
+/** `name -[shape .key]-> target`, `into`/`from` printed as the property. */
+function feedsWithKeys(source: string): string[] {
+    const ast = parse(source, { loc: true, range: true });
+    const results = collectVariables(ast as any, "/test.ts");
+    const output: string[] = [];
+    for (const decl of results.declarations) {
+        for (const use of decl.uses) {
+            for (const fed of use.feeds ?? []) {
+                const key = fed.into ?? fed.from;
+                const label = fed.shape && fed.shape !== "same" ? `-[${fed.shape}${key ? ` .${key}` : ""}]->` : "->";
+                output.push(`${fed.inferred ? "~" : ""}${decl.name} ${label} ${fed.name}`);
+            }
+        }
+    }
+    return output.sort();
+}
+
+test("properties: storing under a property records it", () => {
+    expect(feedsWithKeys(`const data = 1; const meta = 2; const req = { body: data, meta };`))
+        .toEqual(expect.arrayContaining(["data -[contained .body]-> req", "meta -[contained .meta]-> req"]));
+});
+
+test("properties: reading a property records it", () => {
+    expect(feedsWithKeys(`const share = { id: 1 }; const id = share.id;`)).toContain("share -[part .id]-> id");
+});
+
+test("properties: destructuring a declaration reads each property", () => {
+    expect(feedsWithKeys(`const o = { a: 1, b: 2 }; const { a, b: renamed } = o;`))
+        .toEqual(expect.arrayContaining(["o -[part .a]-> a", "o -[part .b]-> renamed"]));
+});
+
+// Gap 26: a whole object passed to a destructured parameter splits into its
+// properties; one property of an object-literal argument going into a plain
+// parameter is stored under that property.
+test("properties: destructured parameters and object-literal arguments record the property", () => {
+    expect(feedsWithKeys(`function f({ a, b }) { return a } const o = {}; f(o);`))
+        .toEqual(expect.arrayContaining(["o -[part .a]-> a", "o -[part .b]-> b"]));
+    expect(feedsWithKeys(`function f(endpoints) { return endpoints } const auth = "a"; f({ authorizationURL: auth });`))
+        .toContain("auth -[contained .authorizationURL]-> endpoints");
+});
+
+// Only the outermost object's property is kept: deeper nesting, arrays and
+// spreads lose it rather than guess.
+test("properties: nesting keeps the outermost property, arrays and spreads keep none", () => {
+    expect(feedsWithKeys(`const x = 1; const o = { outer: { inner: x } };`)).toContain("x -[contained .outer]-> o");
+    expect(feedsWithKeys(`const x = 1; const o = { list: [x] };`)).toContain("x -[contained .list]-> o");
+    expect(feedsWithKeys(`const x = 1; const a = [x];`)).toContain("x -[contained]-> a");
+});
+
+// A value Vena only assumes passes through a call it can't see — `new URL(u)`,
+// `Math.min(t, 1)` — comes out as that call's result: computed, not the value.
+test("shapes: passing through an unresolved call is computed", () => {
+    expect(feedsWithShapes(`const u = "x"; const host = new URL(u).hostname;`)).toContain("~u -[computed]-> host");
+    expect(feedsWithShapes(`const t = 1; const capped = Math.min(t, 10);`)).toContain("~t -[computed]-> capped");
+});
