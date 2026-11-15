@@ -579,7 +579,61 @@ test("formatTrace: each hop is labelled with what arrives", async () => {
     await rm(dir, { recursive: true, force: true });
     const start = resolveTarget(graph, "a.ts:1")[0]!;
     const lines = formatTrace(graph, traverse(graph, indexGraph(graph), start));
-    expect(lines.some((l) => l.includes("-> [part] via") && l.includes("id [variable]"))).toBe(true);
-    expect(lines.some((l) => l.includes("-> [computed] via") && l.includes("label [variable]"))).toBe(true);
+    expect(lines.some((l) => l.includes("-> [part .id] via") && l.includes("id [variable]"))).toBe(true);
+    // Step 3: a computed hop shows the expression that computed it.
+    expect(lines.some((l) => l.includes("-> [computed: `#${id}`] via") && l.includes("label [variable]"))).toBe(true);
     expect(lines.some((l) => /-> via .* same \[variable\]/.test(l))).toBe(true);
+});
+
+/* ------------------------------------------- object properties in traces */
+
+// Outline's OIDC router: four URLs go into one `endpoints` object, and the code
+// reads them back out one property at a time. A value stored under one
+// property must not continue through a read of another.
+async function oidcGraph(): Promise<Graph> {
+    const dir = `${tmpdir()}/vena-props-${crypto.randomUUID()}`;
+    await Bun.write(`${dir}/a.ts`, [
+        "function make(endpoints) {",                   // 1
+        "  const p = endpoints.pkce",                   // 2
+        "  const u = endpoints.userInfoURL",            // 3
+        "  const all = endpoints",                      // 4
+        "  return [p, u, all]",                         // 5
+        "}",                                            // 6
+        "const auth = 'a'",                             // 7
+        "const info = 'i'",                             // 8
+        "make({ authorizationURL: auth, userInfoURL: info, pkce: true })", // 9
+    ].join("\n"));
+    const { graph } = await analyse(dir);
+    await rm(dir, { recursive: true, force: true });
+    return graph;
+}
+
+const reached = (graph: Graph, from: string, direction: "forward" | "backward" = "forward") =>
+    traverse(graph, indexGraph(graph), resolveTarget(graph, from)[0]!, { direction }).steps.map((s) => `${s.node.name}@${s.node.line}`);
+
+test("traverse: a value stored under one property doesn't come out through another", async () => {
+    const graph = await oidcGraph();
+    const fromAuth = reached(graph, "a.ts:7");
+    expect(fromAuth).toContain("endpoints@1");
+    expect(fromAuth).not.toContain("p@2");
+    expect(fromAuth).not.toContain("u@3");
+    // The whole object passed on still holds it.
+    expect(fromAuth).toContain("all@4");
+    const fromInfo = reached(graph, "a.ts:8");
+    expect(fromInfo).toContain("u@3");
+    expect(fromInfo).not.toContain("p@2");
+});
+
+test("traverse: backward, a property read comes only from what was stored under it", async () => {
+    const graph = await oidcGraph();
+    const intoU = reached(graph, "a.ts:3", "backward");
+    expect(intoU).toContain("info@8");
+    expect(intoU).not.toContain("auth@7");
+});
+
+test("formatTrace: hops name the property", async () => {
+    const graph = await oidcGraph();
+    const lines = formatTrace(graph, traverse(graph, indexGraph(graph), resolveTarget(graph, "a.ts:8")[0]!));
+    expect(lines.some((l) => l.includes("[contained .userInfoURL]"))).toBe(true);
+    expect(lines.some((l) => l.includes("[part .userInfoURL]"))).toBe(true);
 });
