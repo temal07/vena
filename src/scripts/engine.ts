@@ -246,6 +246,9 @@ let memberWrites: MemberWrite[] = [];
 /** Gap 20: member writes whose receiver's class is in another file. Their
  *  enclosing targets are expanded once the file's placeholders are answered. */
 let pendingForeignWrites: { receiver: ForeignReceiver; member?: string; id: number; fallback: Binding[]; fallbackInferred: boolean }[] = [];
+/** Functions declared as a function type — `const h: H = (c) => …`,
+ *  `return (c) => …` from a function returning `H` — and that type's name. */
+let functionTypeOf = new WeakMap<TSESTree.Node, string>();
 /** The file's outermost scope, where class names and imports live. */
 let fileScope: Scope | null = null;
 /** Every field node of the file, keyed `${class}:${name}` — filled by resolveFields. */
@@ -527,6 +530,18 @@ function refOfTypeName(name: string): ReceiverRef | undefined {
     return undefined;
 }
 
+/** A parameter typed by the function type it was declared as: that type's
+ *  parameter at its position — in this file, or once the import links. */
+function refOfContextType({ alias, index }: { alias: string; index: number }): ReceiverRef | undefined {
+    const found = fileScope ? lookup(alias, [fileScope]) : undefined;
+    if (found?.kind === "type") {
+        const name = found.fnParamTypes?.[index];
+        return name ? refOfTypeName(name) : undefined;
+    }
+    if (found && importsOurs(found)) return { foreign: { kind: "aliasParam", imp: found, index, path: [] } };
+    return undefined;
+}
+
 /**
  * Gap 20: what the value of `expr` is an instance of, when the code says —
  * `this`, a name whose declaration says (see `typeName`), an imported value,
@@ -544,7 +559,8 @@ function refOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null):
             const found = lookup(expr.name, chain);
             if (!found) return undefined;
             if (importsOurs(found)) return { foreign: { kind: "valueImport", imp: found, path: [] } };
-            return found.typeName ? refOfTypeName(found.typeName) : undefined;
+            if (found.typeName) return refOfTypeName(found.typeName);
+            return found.contextType ? refOfContextType(found.contextType) : undefined;
         }
         case "MemberExpression": {
             if (expr.computed) return undefined;
@@ -1162,6 +1178,7 @@ export function collectVariables(
     memberReads = [];
     memberWrites = [];
     pendingForeignWrites = [];
+    functionTypeOf = new WeakMap();
     resolvedFields = new Map();
     chainCache = null;
     // Same reasoning for the walk state. A balanced walk leaves both at their
@@ -1609,6 +1626,11 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             // for a destructuring pattern, none for `let x` with no init.
             const targets = scopeDeclarations.slice(before);
             // `const c = new C()` holds a C (gap 20), unless annotated otherwise.
+            // `const h: H = (c) => …` — the function is an H.
+            if (decl.init && (decl.init.type === "ArrowFunctionExpression" || decl.init.type === "FunctionExpression")) {
+                const declared = decl.id.type === "Identifier" ? typeNameOf(decl.id.typeAnnotation) : undefined;
+                if (declared) functionTypeOf.set(decl.init, declared);
+            }
             // `const { a, b: c } = o` — which property each name takes.
             const previousKeys = declaratorKeys;
             declaratorKeys = new Map();
@@ -1723,6 +1745,11 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // triggers walkVariables only if node.argument exists
         // If it is an empty return statement, we don't need to walk it. 
 
+        // `(): H => { return (c) => … }` — what's returned is an H.
+        if (node.argument && (node.argument.type === "ArrowFunctionExpression" || node.argument.type === "FunctionExpression")) {
+            const fnScope = [...stack].reverse().find((scope) => scope.fnReturnType !== undefined);
+            if (fnScope?.fnReturnType) functionTypeOf.set(node.argument, fnScope.fnReturnType);
+        }
         if (node.argument)
             walkVariables(node.argument, results, stack);
 
@@ -1795,6 +1822,20 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             const declared = paramDeclarations.find((p) => p.start === id.range[0]);
             declared?.uses.push({ ...makeUse(id), feeds: [feedOf(field, false)] });
         }
+        // Declared as a function type: each plain parameter without an
+        // annotation of its own takes that type's parameter at its position.
+        const declaredAs = functionTypeOf.get(node);
+        if (declaredAs) {
+            slots.forEach((slot, index) => {
+                const only = slot.names.length === 1 ? slot.names[0] : undefined;
+                if (only && !only.typeName && !slot.keys && !slot.rest) only.contextType = { alias: declaredAs, index };
+            });
+        }
+        // `(): H => async (c) => …` — an arrow's expression body is what it returns.
+        const returnsType = typeNameOf(node.returnType);
+        if (returnsType && (node.body?.type === "ArrowFunctionExpression" || node.body?.type === "FunctionExpression")) {
+            functionTypeOf.set(node.body, returnsType);
+        }
         // if there is a funcBinding, set it to the filled paramDeclarations list.
         if (funcBinding) {
             funcBinding.params = paramDeclarations;
@@ -1811,6 +1852,7 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             savedFeedsInferred: currentFeedsInferred,
             savedFunction: currentFunction,
             savedThisClass: thisClass,
+            fnReturnType: typeNameOf(node.returnType) ?? null,
         });
         // `this`: an arrow keeps the one around it; a method's is its class;
         // any other function gets a `this` of its own, which is no class we know.
@@ -2055,6 +2097,8 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             results.declarations.push(methodBinding);
             methodBindings.push({ binding: methodBinding, scope: stack[stack.length - 1]! });
             if (value.type === "FunctionExpression") nextFunctionIsMethod = true;
+            const declared = typeNameOf(node.typeAnnotation);
+            if (declared) functionTypeOf.set(value, declared);
             const previous = currentFeedTargets;
             const previousInferred = currentFeedsInferred;
             currentFeedTargets = [methodBinding];
@@ -2270,7 +2314,13 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         node.type === "TSInterfaceDeclaration" ||
         node.type === "TSTypeAliasDeclaration"
     ) {
-       stack[stack.length - 1]!.declarations.push(makeBinding(node.id, "declaration", "type"));
+       const typeBinding = makeBinding(node.id, "declaration", "type");
+       // `type H = (c: Ctx, next: Next) => …` — what each parameter is.
+       if (node.type === "TSTypeAliasDeclaration" && node.typeAnnotation.type === "TSFunctionType") {
+           typeBinding.fnParamTypes = node.typeAnnotation.params.map((param) =>
+               "typeAnnotation" in param ? typeNameOf(param.typeAnnotation) : undefined);
+       }
+       stack[stack.length - 1]!.declarations.push(typeBinding);
        return;
     }
 

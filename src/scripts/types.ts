@@ -120,6 +120,13 @@ export interface Binding {
      *  On a getter, its return type's. Resolved to a class only when used as a
      *  receiver — the name may be an interface or alias, which names none. */
     typeName?: string;
+    /** For `kind: "type"`, a function type (`type H = (c: Ctx) => …`): the
+     *  class each of its parameters names, by position, as `typeName` would. */
+    fnParamTypes?: (string | undefined)[];
+    /** A parameter with no annotation of its own, in a function declared as a
+     *  function type (`const h: H = (c) => …`): its type is that type's
+     *  parameter at `index`. */
+    contextType?: { alias: string; index: number };
     /** For `kind: "class"` only: the name its `extends` gives, when that is a
      *  plain name — followed across files for inherited members (gap 20). */
     superName?: string;
@@ -226,6 +233,9 @@ export type Scope = {
      *  Saved and restored as a pair — the flag qualifies those targets, so
      *  restoring one without the other silently mislabels edges. */
     savedFeedsInferred?: boolean;
+    /** Function scopes only: the function type the function says it returns
+     *  (`(): H => …`), or null when it says none. Blocks leave it unset. */
+    fnReturnType?: string | null;
     /** The `currentFunction` that was active just before entering this
      *  scope, restored when the scope is popped so flow tracking doesn't
      *  leak into or out of the scope it doesn't belong to. */
@@ -256,7 +266,14 @@ export type Scope = {
  * itself (`env`), whose own declaration says what it holds. `path` is the
  * fields or getters read after it (`c.r` is `Ctx`'s import, path `["r"]`).
  */
-export type ForeignReceiver = { kind: "typeImport" | "valueImport"; imp: Binding; path: string[] };
+export type ForeignReceiver = {
+    kind: "typeImport" | "valueImport" | "aliasParam";
+    imp: Binding;
+    path: string[];
+    /** `aliasParam`: a parameter typed by the imported function type `imp` —
+     *  which of that type's parameters it is. */
+    index?: number;
+};
 
 export interface ReExport {
     /** The name this module publishes. `undefined` for a bare `export * from`,

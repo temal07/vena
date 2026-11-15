@@ -648,9 +648,13 @@ export async function analyse(projectDir: string): Promise<{
   const classOfReceiver = (receiver: ForeignReceiver, path = receiver.path): Binding | undefined => {
     const real = linkedImports.get(receiver.imp);
     if (!real) return undefined;
-    let cls = receiver.kind === "typeImport"
-      ? (real.kind === "class" ? real : undefined)
-      : (real.typeName ? classByName(real.file, real.typeName) : undefined);
+    let cls: Binding | undefined;
+    if (receiver.kind === "typeImport") cls = real.kind === "class" ? real : undefined;
+    else if (receiver.kind === "aliasParam") {
+      // A parameter of an imported function type: what that type says it is.
+      const name = real.kind === "type" ? real.fnParamTypes?.[receiver.index ?? -1] : undefined;
+      cls = name ? classByName(real.file, name) : undefined;
+    } else cls = real.typeName ? classByName(real.file, real.typeName) : undefined;
     for (const step of path) {
       if (!cls) return undefined;
       const member = fieldOfClass(cls, step) ?? getterOfClass(cls, step);
