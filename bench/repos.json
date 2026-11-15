@@ -1,0 +1,15 @@
+{
+  "_comment": "Each repo is either a git URL pinned to a commit, or a local path. Pin commits so line numbers in questions.json stay valid. Resurface is cloned from the local repo so later edits (and untracked files like src/graph.json) don't leak in.",
+  "hono": {
+    "url": "https://github.com/honojs/hono",
+    "commit": "f6fbaf0299c48eea9e656e03e2ffe7ac755e8823"
+  },
+  "resurface": {
+    "url": "/Users/temiralimov/Desktop/resurface",
+    "commit": "741062b81d608c588320cb095668205109cec496"
+  },
+  "outline": {
+    "url": "https://github.com/outline/outline",
+    "commit": "4554494ed88f66a12459cc6ab4dd1c8c9d551bf9"
+  }
+}

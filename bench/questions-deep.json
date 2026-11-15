@@ -1,0 +1,133 @@
+[
+  {
+    "id": "deep-outline-model-save",
+    "repo": "outline",
+    "direction": "forward",
+    "question": "In Outline's web app, `Model.save(params)` (app/models/base/Model.ts) sends a model's changes to the server. Follow `params` until it becomes the body of the network request, on every path (including the API client's batched path). List every function parameter and class field it passes through, in any file, for the base classes the code names (don't list subclass overrides).",
+    "difficulty": "hard",
+    "required": [
+      "app/stores/base/Store.ts:382",
+      "app/stores/base/Store.ts:400",
+      "app/stores/base/Store.ts:424",
+      "app/utils/ApiClient.ts:429",
+      "app/utils/ApiClient.ts:504",
+      "app/utils/ApiClient.ts:135",
+      "app/utils/ApiClient.ts:138",
+      "app/utils/ApiClient.ts:90|app/utils/ApiClient.ts:464",
+      "app/utils/ApiClient.ts:534",
+      "app/utils/ApiClient.ts:535"
+    ],
+    "acceptable": [
+      "app/models/base/Model.ts:169",
+      "app/models/base/Model.ts:178",
+      "app/models/base/Model.ts:213",
+      "app/stores/base/Store.ts:383",
+      "app/utils/ApiClient.ts:511",
+      "app/utils/ApiClient.ts:212",
+      "app/utils/ApiClient.ts:519",
+      "app/utils/ApiClient.ts:543"
+    ],
+    "notes": "this.store.save({...params, id}) -> Store.save(params) -> this.create / this.update(params) -> client.post(`/x.create|update`, {...params}) where client = new ApiClient() -> post(data) -> deduplicate(data) -> fetch(data) -> body = JSON.stringify(data); batched: this.batchQueue.push({ body: data }) -> flushBatch(queue) -> group -> fetch('/batch', ...)."
+  },
+  {
+    "id": "deep-hono-request-object",
+    "repo": "hono",
+    "direction": "forward",
+    "question": "In Hono, a `Request` enters through `app.fetch(request)` (src/hono-base.ts). List every function parameter and class field in src/ (excluding tests, adapters and middleware) that comes to hold that original Request object itself — not values derived from it or new Requests built from it.",
+    "difficulty": "hard",
+    "required": [
+      "src/hono-base.ts:426",
+      "src/utils/url.ts:109",
+      "src/utils/url.ts:170",
+      "src/context.ts:352",
+      "src/context.ts:300",
+      "src/request.ts:70",
+      "src/request.ts:49",
+      "src/hono-base.ts:366",
+      "src/hono-base.ts:392"
+    ],
+    "acceptable": [
+      "src/hono-base.ts:499",
+      "src/hono-base.ts:502",
+      "src/hono-base.ts:137",
+      "src/hono-base.ts:440",
+      "src/context.ts:301",
+      "src/context.ts:366"
+    ],
+    "notes": "fetch -> #dispatch(request) -> this.getPath(request) (getPath / getPathNoStrict) and new Context(request) -> #rawRequest -> new HonoRequest(this.#rawRequest) -> raw; mount(): replaceRequest(c.req.raw) where replaceRequest may be `(request) => request`, result in `request`."
+  },
+  {
+    "id": "deep-outline-oidc-auth-uri",
+    "repo": "outline",
+    "direction": "forward",
+    "question": "Outline's OIDC plugin has an authorization-URL setting, `OIDC_AUTH_URI` (plugins/oidc/server/env.ts). Where does its value end up? List every variable, class field and function parameter in the project that receives the value or a value computed from it. Stop at calls into third-party libraries, and don't list places that only assign the setting.",
+    "difficulty": "hard",
+    "required": [
+      "plugins/oidc/server/auth/oidc.ts:12",
+      "plugins/oidc/server/index.ts:9",
+      "plugins/oidc/server/auth/oidcRouter.ts:47",
+      "plugins/oidc/server/auth/resolveProviderId.ts:16",
+      "plugins/oidc/server/oidc.ts:6"
+    ],
+    "acceptable": [
+      "plugins/oidc/server/auth/oidc.ts:30",
+      "plugins/oidc/server/auth/oidcRouter.ts:57",
+      "plugins/oidc/server/auth/oidcRouter.ts:151",
+      "plugins/oidc/server/auth/resolveProviderId.ts:25",
+      "server/utils/oauth.ts:120"
+    ],
+    "notes": "Two hasManualConfig checks; createOIDCRouter(router, { authorizationURL }) -> `endpoints` -> passport's OIDCStrategy (third-party) and new URL(...).hostname -> resolveProviderId(hostname); OIDCClient's `endpoints` field (never read for `authorize`). Trap: only `endpoints.userInfoURL` reaches passport.ts's request(endpoint) and fetch(url) — the authorization URL does not."
+  },
+  {
+    "id": "deep-outline-json-patch-operation",
+    "repo": "outline",
+    "direction": "forward",
+    "question": "Outline's JSON-patch library (shared/utils/rfc6902) applies patches with `applyPatch(object, patch)`. Where does each operation object of the patch go? List every function parameter and class field that receives an operation object itself (not values read from it).",
+    "difficulty": "medium",
+    "required": [
+      "shared/utils/rfc6902/patch.ts:229",
+      "shared/utils/rfc6902/patch.ts:66",
+      "shared/utils/rfc6902/patch.ts:83",
+      "shared/utils/rfc6902/patch.ts:109",
+      "shared/utils/rfc6902/patch.ts:142",
+      "shared/utils/rfc6902/patch.ts:183",
+      "shared/utils/rfc6902/patch.ts:207",
+      "shared/utils/rfc6902/patch.ts:217"
+    ],
+    "acceptable": ["shared/utils/rfc6902/index.ts:33", "shared/utils/rfc6902/index.ts:32"],
+    "notes": "patch.map((operation) => apply(object, operation)) -> apply's `operation` -> add/remove/replace/move/copy/test by op, and InvalidOperationError(operation) (a parameter property, so also a field) from apply and move."
+  },
+  {
+    "id": "deep-hono-route-handler",
+    "repo": "hono",
+    "direction": "forward",
+    "question": "In Hono, a handler registered with `app.get('/path', handler)` (the method functions HonoBase's constructor creates) is handed to the app's router. List every function parameter in src/ (excluding tests) that receives the handler, or the `[handler, route]` tuple holding it, on its way into the router — in every router implementation. Don't follow it back out through match().",
+    "difficulty": "hard",
+    "required": [
+      "src/hono-base.ts:155",
+      "src/hono-base.ts:405",
+      "src/router/reg-exp-router/router.ts:54",
+      "src/router/reg-exp-router/prepared-router.ts:47",
+      "src/router/reg-exp-router/prepared-router.ts:19",
+      "src/router/reg-exp-router/prepared-router.ts:28",
+      "src/router/smart-router/router.ts:13",
+      "src/router/pattern-router/router.ts:12",
+      "src/router/linear-router/router.ts:15",
+      "src/router/trie-router/router.ts:9",
+      "src/router/trie-router/node.ts:28"
+    ],
+    "acceptable": [
+      "src/hono-base.ts:148",
+      "src/hono-base.ts:407",
+      "src/hono-base.ts:142",
+      "src/hono-base.ts:136",
+      "src/router/reg-exp-router/prepared-router.ts:62",
+      "src/router/reg-exp-router/router.ts:38",
+      "src/router/smart-router/router.ts:7",
+      "src/router/pattern-router/router.ts:10",
+      "src/router/linear-router/router.ts:13",
+      "src/router/trie-router/router.ts:7"
+    ],
+    "notes": "this[method] = (args1, ...args) -> args.forEach((handler) => this.#addRoute(..., handler)) -> #addRoute(handler) -> this.router.add(method, path, [handler, r]). `router` is the Router interface, so every implementation's add receives it: RegExpRouter, PreparedRegExpRouter (-> #addWildcard(handlerData) and #addPath(handler)), SmartRouter, PatternRouter, LinearRouter, TrieRouter (-> Node.insert(handler))."
+  }
+]
