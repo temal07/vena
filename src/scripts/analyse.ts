@@ -1,7 +1,7 @@
 import { argLanding, argTargets, attachUse, carryLanding, collectVariables, landed, withShape, relativeSpecifierResolver, type SpecifierResolver } from "./engine";
 import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
-import type { Binding, ForeignReceiver, Graph, GraphEdge, Occurrence, Results, Use } from "./types";
+import type { Binding, ForeignReceiver, Graph, GraphEdge, Guard, Occurrence, Results, Use } from "./types";
 import { dirname, isAbsolute, resolve } from "path";
 
 type Feed = NonNullable<Use["feeds"]>[number];
@@ -427,6 +427,11 @@ export async function analyse(projectDir: string): Promise<{
     return text.length > 80 ? `${text.slice(0, 77)}...` : text;
   }
 
+  /** A use's conditions as text, innermost first; `not ` marks one that must be false. */
+  function whenText(file: string, guards: Guard[]): string[] {
+    return guards.map((g) => `${g.not ? "not " : ""}${changeText(file, g.range)}`);
+  }
+
   function codeAt(file: string, line: number): string {
     const lines = (fileLines[file] ??= fileTexts[file]?.split("\n") ?? []);
     const text = lines[line - 1]?.trim() ?? "";
@@ -772,6 +777,12 @@ export async function analyse(projectDir: string): Promise<{
       // skip every node that has imports
       if (declaration.kind === "import") continue;
 
+      // A return's conditions, as text (see `Use.when`).
+      for (const returned of declaration.returns ?? []) {
+        for (const at of returned.at ?? []) {
+          if (at.when) at.when = whenText(declaration.file, at.when as Guard[]);
+        }
+      }
       graph.nodes.push({ ...declaration, id: nodeId(declaration.file, declaration.start) });
     }
   }
@@ -816,11 +827,15 @@ export async function analyse(projectDir: string): Promise<{
         if (fed.into !== undefined) occurrence.into = fed.into;
         if (fed.from !== undefined) occurrence.from = fed.from;
         if (fed.change) occurrence.change = changeText(use.file, fed.change);
+        if (use.when) occurrence.when = whenText(use.file, use.when);
         edge.occurrences.push(occurrence);
         allInferred.set(key, (allInferred.get(key) ?? true) && fed.inferred === true);
       }
     }
   }
+  // The conditions are on the occurrences now; dropped from the uses so the
+  // graph doesn't carry them twice.
+  for (const node of graph.nodes) for (const use of node.uses) delete use.when;
   // Stamped only when true, so a proven edge keeps the shape it always had.
   for (const [key, edge] of edgesByKey) {
     if (allInferred.get(key)) edge.inferred = true;

@@ -53,6 +53,8 @@ export type GraphNode = Binding & { id: string };
 export type Occurrence = {
     file: string; line: number; code: string; argOf?: number; resultOf?: number;
     shape?: FlowShape; into?: string; from?: string; change?: string;
+    /** Conditions the flow happens under, innermost first; see types.ts. */
+    when?: string[];
 };
 export type GraphEdge = { source: string; target: string; occurrences: Occurrence[]; inferred?: boolean; shape?: FlowShape };
 export type Graph = { root: string; nodes: GraphNode[]; edges: GraphEdge[] };
@@ -79,7 +81,13 @@ export type TraceStep = {
     /** The edge we arrived by was inferred — the value passed through a call
      *  whose callee never resolved, so this hop is assumed, not proven. Gap 18. */
     inferred?: boolean;
+    /** What the hop went through: the edge (its occurrences), or a function's
+     *  `return` — which lines, under which conditions. Absent on the start. */
+    via?: Via;
 };
+
+/** How a step was reached: an edge, or a `return`. */
+export type Via = { edge?: GraphEdge; returned?: Returned };
 
 export type TraceResult = {
     steps: TraceStep[];
@@ -107,7 +115,7 @@ export type GraphIndex = {
     ownerOf: Map<string, GraphNode>;
 };
 
-type Returned = NonNullable<GraphNode["returns"]>[number];
+export type Returned = NonNullable<GraphNode["returns"]>[number];
 
 /** The calls whose result a function returns, as `file:offset` sites. The call
  *  sits inside the returning function, so its file is that function's file. */
@@ -381,6 +389,7 @@ export function traverse(
          * on. Backward: we are asking where that property came from.
          */
         held?: string,
+        via?: Via,
     ): void {
         // Checked before emitting rather than after, so `maxNodes` is a hard cap
         // on lines produced and not merely on lines expanded.
@@ -399,11 +408,11 @@ export function traverse(
             held ?? "",
         ].join("|");
         if (visited.has(key)) {
-            result.steps.push({ node, depth, note, revisited: true, inferred });
+            result.steps.push({ node, depth, note, revisited: true, inferred, via });
             return;
         }
         visited.add(key);
-        result.steps.push({ node, depth, note, revisited: false, inferred });
+        result.steps.push({ node, depth, note, revisited: false, inferred, via });
 
         if (depth >= maxDepth) {
             result.depthLimited = true;
@@ -474,15 +483,15 @@ export function traverse(
                 const owner = next.kind === "param" ? index.ownerOf.get(next.id) : undefined;
                 const entering = owner ? sitesOf(edge, "argOf") : new Set<string>();
                 if (owner && entering.size > 0) {
-                    walk(next, depth + 1, label, edge.inferred === true, enter(nextContext, owner.id, entering), undefined, undefined, nextHeld);
+                    walk(next, depth + 1, label, edge.inferred === true, enter(nextContext, owner.id, entering), undefined, undefined, nextHeld, { edge });
                 }
                 if (entering.size === 0 || hasNonArgument(edge)) {
-                    walk(next, depth + 1, label, edge.inferred === true, nextContext, undefined, undefined, nextHeld);
+                    walk(next, depth + 1, label, edge.inferred === true, nextContext, undefined, undefined, nextHeld, { edge });
                 }
             } else {
                 const results = next.kind === "function" ? sitesOf(edge, "resultOf") : undefined;
                 walk(next, depth + 1, label, edge.inferred === true, nextContext,
-                    undefined, results && results.size > 0 ? results : undefined, nextHeld);
+                    undefined, results && results.size > 0 ? results : undefined, nextHeld, { edge });
             }
         };
 
@@ -539,7 +548,7 @@ export function traverse(
                     returned.direct === true;
                 if (!applies) continue;
                 const inCall = innermostCallTo(context, fn);
-                walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, held);
+                walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, held, { returned });
             }
         } else if (node.kind === "function" && node.returns) {
             // Reached through a call's result: its returns are inside that call.
@@ -551,14 +560,73 @@ export function traverse(
                 // `return f(x)`: what came back is f's result at that call, so f
                 // is entered through it. `return v` (or an older graph): v itself.
                 const calls = returnedCalls(node, returned);
-                if (calls.size > 0) walk(next, depth + 1, "<- returns ", false, inner, undefined, calls, held);
-                if (calls.size === 0 || returned.direct || untold(returned)) walk(next, depth + 1, "<- returns ", false, inner, undefined, undefined, held);
+                if (calls.size > 0) walk(next, depth + 1, "<- returns ", false, inner, undefined, calls, held, { returned });
+                if (calls.size === 0 || returned.direct || untold(returned)) walk(next, depth + 1, "<- returns ", false, inner, undefined, undefined, held, { returned });
             }
         }
     }
 
     walk(start, 0, "", false, []);
     return result;
+}
+
+/* --------------------------------------------------------------- conditions */
+
+/** `(x)` → `x`, when the outer parentheses wrap the whole thing. */
+function unwrap(text: string): string {
+    if (!text.startsWith("(") || !text.endsWith(")")) return text;
+    let depth = 0;
+    for (let i = 0; i < text.length; i++) {
+        if (text[i] === "(") depth++;
+        else if (text[i] === ")") depth--;
+        if (depth === 0 && i < text.length - 1) return text;
+    }
+    return text.slice(1, -1);
+}
+
+/** A condition the way a reader says it: `not !x` is `x`, and `not a === b`
+ *  needs brackets to mean what it says. */
+export function readableCondition(cond: string): string {
+    if (!cond.startsWith("not ")) return cond;
+    const test = unwrap(cond.slice(4));
+    if (/^!(?!=)/.test(test)) return unwrap(test.slice(1));
+    // `not a !== b` is `a === b`, when the comparison is the whole test.
+    const flip: Record<string, string> = { "===": "!==", "!==": "===", "==": "!=", "!=": "==" };
+    const compare = test.match(/^([^&|?=!<>]+?)\s*(===|!==|==|!=)\s*([^&|?=!<>]+)$/);
+    if (compare) return `${compare[1]} ${flip[compare[2]!]} ${compare[3]}`;
+    return /\s/.test(test) ? `not (${test})` : `not ${test}`;
+}
+
+/** Conditions read as one: `a and (b || c)`. */
+export function joinConditions(when: string[]): string {
+    if (when.length < 2) return when.join("");
+    return when.map((c) => (/\|\||\?\?|\s\?\s/.test(c) && !c.startsWith("not (") ? `(${c})` : c)).join(" and ");
+}
+
+/** Where a hop happened and what it needed, outermost condition first:
+ *  each `return` it left by, or the line of the edge it took. An edge's
+ *  conditions count only when every occurrence has some — one unconditional
+ *  occurrence means the flow can always happen. */
+export function hopSites(step: TraceStep): { line: number; when: string[] }[] {
+    const order = (when?: string[]) => (when ?? []).map(readableCondition).reverse();
+    if (step.via?.returned) {
+        return (step.via.returned.at ?? []).map((at) => ({ line: at.line, when: order(at.when as string[] | undefined) }));
+    }
+    const occurrences = step.via?.edge?.occurrences ?? [];
+    const first = occurrences[0];
+    if (!first || !occurrences.every((o) => o.when && o.when.length > 0)) return [];
+    return [{ line: first.line, when: order(first.when) }];
+}
+
+/** The plain trace's tail for a hop: which return, and under what conditions. */
+function plainConditions(graph: Graph, step: TraceStep): string {
+    const sites = hopSites(step);
+    const only = (when: string[]) => (when.length > 0 ? ` only if ${joinConditions(when)}` : "");
+    if (step.via?.returned) {
+        if (sites.length === 0) return "";
+        return ` — returned at line ${sites.map((s) => `${s.line}${only(s.when)}`).join(", ")}`;
+    }
+    return sites.length > 0 ? ` —${only(sites[0]!.when)}` : "";
 }
 
 export function formatTrace(graph: Graph, result: TraceResult): string[] {
@@ -569,9 +637,10 @@ export function formatTrace(graph: Graph, result: TraceResult): string[] {
         // edge we arrived by, not the node we arrived at — the same node can be
         // reached by a proven edge elsewhere in the same trace.
         const mark = step.inferred ? " ~inferred" : "";
+        const cond = plainConditions(graph, step);
         return step.revisited
             ? `${indent}${step.note}${step.node.name} (${at}) — already visited${mark}`
-            : `${indent}${step.note}${step.node.name} [${step.node.kind}] (${at})${mark}`;
+            : `${indent}${step.note}${step.node.name} [${step.node.kind}] (${at})${mark}${cond}`;
     });
     if (result.depthLimited) lines.push(`vena-trace: some branches stopped at the depth limit — raise it with --depth N`);
     if (result.truncated) lines.push(`vena-trace: output truncated at ${result.steps.length} nodes — raise it with --max N`);
@@ -584,6 +653,7 @@ const USAGE =
     "vena-trace — follow one value through a graph built by `vena`.\n" +
     "\n" +
     "Usage: vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]\n" +
+    "                  [--plain | --pretty] [--tests]\n" +
     "  <target>      what to trace: file:line (`compose.ts:38`), file:name\n" +
     "                (`compose.ts:res`), file:line:name (`compose.ts:38:res`), or\n" +
     "                a bare name (`res`). Ambiguous input lists the matches with\n" +
@@ -594,6 +664,10 @@ const USAGE =
     "  --strict      proven edges only — drop flow assumed through unresolved calls\n" +
     `  --depth N     maximum hops (default ${DEFAULT_DEPTH})\n` +
     `  --max N       maximum nodes printed (default ${DEFAULT_MAX})\n` +
+    "  --pretty      the readable layout (the default in a terminal)\n" +
+    "  --plain       one hop per line, every label spelled out (the default when\n" +
+    "                piped, which is how agents read it)\n" +
+    "  --tests       show hops into test files (the readable layout folds them)\n" +
     "\n" +
     "Output marked `~inferred` passed through a call vena could not resolve, so the\n" +
     "hop is assumed rather than proven. `--strict` omits those.\n" +
@@ -606,7 +680,7 @@ const USAGE =
     "property, or with the whole object.";
 
 /** Flags carry a value or they don't; one set can't drive both cases. */
-const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s"]);
+const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s", "--plain", "--pretty", "--tests"]);
 const VALUE_FLAGS = new Set(["--depth", "-d", "--max", "-m"]);
 
 export type ParsedArgs = {
@@ -615,6 +689,9 @@ export type ParsedArgs = {
     maxDepth: number;
     maxNodes: number;
     strict: boolean;
+    /** Readable layout or the plain one; undefined means decide by terminal. */
+    pretty?: boolean;
+    tests: boolean;
 };
 
 /**
@@ -629,6 +706,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
     let maxDepth = DEFAULT_DEPTH;
     let maxNodes = DEFAULT_MAX;
     let strict = false;
+    let pretty: boolean | undefined;
+    let tests = false;
 
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i]!;
@@ -640,6 +719,9 @@ export function parseArgs(argv: string[]): ParsedArgs {
 
         if (BOOL_FLAGS.has(arg)) {
             if (arg === "--back" || arg === "-b") direction = "backward";
+            else if (arg === "--plain") pretty = false;
+            else if (arg === "--pretty") pretty = true;
+            else if (arg === "--tests") tests = true;
             else strict = true;
             continue;
         }
@@ -657,7 +739,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
         i++;
     }
 
-    return { positionals, direction, maxDepth, maxNodes, strict };
+    return { positionals, direction, maxDepth, maxNodes, strict, pretty, tests };
 }
 
 async function main(): Promise<void> {
@@ -699,6 +781,14 @@ async function main(): Promise<void> {
 
     const starts = resolveTarget(graph, target);
     const index = indexGraph(graph);
+    // A person at a terminal gets the readable layout; anything reading a pipe
+    // (an agent, a script) gets the plain one it was built against.
+    const pretty = args.pretty ?? process.stdout.isTTY === true;
+    const { formatPretty } = pretty ? await import("./pretty") : { formatPretty: undefined };
+    const color = pretty && !process.env.NO_COLOR;
+    const render = (result: TraceResult) => formatPretty
+        ? formatPretty(graph, index, result, { direction: args.direction, tests: args.tests, color })
+        : formatTrace(graph, result);
     const options = {
         direction: args.direction,
         maxDepth: args.maxDepth,
@@ -745,7 +835,7 @@ async function main(): Promise<void> {
         }
         for (const start of from) {
             console.log("");
-            for (const text of formatTrace(graph, traverse(graph, index, start, options))) console.log(text);
+            for (const text of render(traverse(graph, index, start, options))) console.log(text);
         }
         return;
     }
@@ -761,7 +851,7 @@ async function main(): Promise<void> {
 
     const result = traverse(graph, index, starts[0]!, options);
 
-    for (const line of formatTrace(graph, result)) console.log(line);
+    for (const line of render(result)) console.log(line);
 }
 
 if (import.meta.main) await main();

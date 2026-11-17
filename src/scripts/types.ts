@@ -150,7 +150,12 @@ export interface Binding {
      *  `calls` with the start offset of each call it is the callee of
      *  (`return f(x)` returns that call's result, not `f`). query.ts needs the
      *  difference to keep a value inside the call it belongs to. */
-    returns?: { name: string, file: string, start: number, direct?: boolean, calls?: number[] }[];
+    returns?: {
+        name: string, file: string, start: number, direct?: boolean, calls?: number[],
+        /** Each `return` that hands it back: its line, and the conditions it
+         *  runs under (see `Use.when`) — ranges in the engine, text in the graph. */
+        at?: { line: number; when?: Guard[] | string[] }[],
+    }[];
     /** 0-based byte offset of the declaration's identifier (from `range`).
      *  Combined with `file`, this is the declaration's stable node id. */
     start: number;
@@ -211,7 +216,15 @@ export interface Use {
      *  the start offset of that call. With `feeds[].call` it identifies one call
      *  site exactly, which line numbers can't when a call spans lines. */
     call?: number;
+    /** The conditions this use only runs under, within its function, innermost
+     *  first: the enclosing `if`s, ternaries and `&&`s, and the early exits
+     *  before it (`if (x) return;` means what follows runs only when `x` is
+     *  false). Source ranges here; analyse.ts turns them into text. */
+    when?: Guard[];
 }
+
+/** One condition: the source range of a test, and whether it must be false. */
+export type Guard = { range: [number, number]; not?: boolean };
 
 /**
  * One level of lexical scope while walking (global, a function body, or a
@@ -422,6 +435,9 @@ export type Occurrence = {
     from?: string;
     /** The expression that computes what arrives, as source text. */
     change?: string;
+    /** The conditions this flow happens under, innermost first, as source
+     *  text; a condition that must be false starts with `not `. */
+    when?: string[];
 };
 
 /** A data-flow edge: some use of `source` fed `target` (a variable

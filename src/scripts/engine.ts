@@ -1,4 +1,4 @@
-import type { Binding, Kind, Scope, Results, ReExport, Use, ForeignReceiver, ParamSlot, FlowShape } from "./types";
+import type { Binding, Kind, Scope, Results, ReExport, Use, ForeignReceiver, ParamSlot, FlowShape, Guard } from "./types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { resolve, dirname, isAbsolute } from "path";
 import { BUILTIN_METHODS, KNOWN_GLOBALS } from "./globals";
@@ -895,6 +895,11 @@ export function attachUse(found: Binding, use: Use, wasInReturnStatement: boolea
             entry = { name: found.name, file: found.file, start: found.start };
             fn.returns.push(entry);
         }
+        // Which `return` it was, and when that return runs.
+        entry.at ??= [];
+        if (!entry.at.some((a) => a.line === use.line)) {
+            entry.at.push(use.when ? { line: use.line, when: use.when } : { line: use.line });
+        }
         // `return f(x)` hands back the result of that call, not `f` itself.
         if (use.call !== undefined) {
             entry.calls ??= [];
@@ -1064,6 +1069,10 @@ function flowHere(start: FlowShape = "same"): Landing {
                 candidate = undefined;
                 shape = strongerShape(shape, "contained");
                 break;
+            // `for (const x of xs)`: x is one element of xs.
+            case "ForOfStatement":
+                if (parent.right === child) return landing(child, strongerShape(shape, "part"));
+                return landing(parent, strongerShape(shape, "computed"));
             default:
                 return landing(parent, strongerShape(shape, "computed"));
         }
@@ -1136,14 +1145,82 @@ function stampedFeed(target: Binding, start?: FlowShape): Feed {
     return fed;
 }
 
+/** Guards kept per use — the innermost few say what matters, and a long run of
+ *  early exits would otherwise copy itself onto every use after it. */
+const MAX_GUARDS = 3;
+
+const isFunctionNode = (node: TSESTree.Node) =>
+    node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression";
+
+/** The statement leaves its block: `return`, `throw`, `continue`, `break`, or
+ *  a block that ends in one. */
+function exits(statement: TSESTree.Node): boolean {
+    switch (statement.type) {
+        case "ReturnStatement": case "ThrowStatement": case "ContinueStatement": case "BreakStatement":
+            return true;
+        case "BlockStatement": {
+            const last = statement.body[statement.body.length - 1];
+            return last !== undefined && exits(last);
+        }
+        default:
+            return false;
+    }
+}
+
+/**
+ * The conditions the node at the top of `ancestors` runs under, innermost
+ * first, stopping at the enclosing function — what's outside it decides when
+ * the function exists, not when this line runs. See `Use.when`.
+ */
+function conditionsHere(): Guard[] {
+    const guards: Guard[] = [];
+    const add = (test: TSESTree.Node, not?: boolean) => {
+        guards.push(not ? { range: [test.range[0], test.range[1]], not: true } : { range: [test.range[0], test.range[1]] });
+    };
+    for (let i = ancestors.length - 1; i > 0 && guards.length < MAX_GUARDS; i--) {
+        const child = ancestors[i]!;
+        const parent = ancestors[i - 1]!;
+        if (isFunctionNode(parent)) break;
+        switch (parent.type) {
+            case "IfStatement":
+            case "ConditionalExpression":
+                if (parent.consequent === child) add(parent.test);
+                else if (parent.alternate === child) add(parent.test, true);
+                break;
+            case "LogicalExpression":
+                if (parent.right === child && parent.operator === "&&") add(parent.left);
+                else if (parent.right === child && parent.operator === "||") add(parent.left, true);
+                break;
+            case "BlockStatement":
+            case "SwitchCase": {
+                // `if (x) return;` before this statement: it runs only when x is false.
+                const body: TSESTree.Node[] = parent.type === "BlockStatement" ? parent.body : parent.consequent;
+                const at = body.indexOf(child);
+                for (let j = at - 1; j >= 0 && guards.length < MAX_GUARDS; j--) {
+                    const earlier = body[j]!;
+                    if (earlier.type === "IfStatement" && !earlier.alternate && exits(earlier.consequent)) add(earlier.test, true);
+                }
+                break;
+            }
+        }
+    }
+    return guards;
+}
+
 // Build a Use from an Identifier-like node.
 function makeUse(idNode: any): Use {
-    return {
+    const use: Use = {
         name: idNode.name || String(idNode.value),
         line: idNode.loc?.start.line ?? -1,
         start: idNode.range?.[0] ?? -1,
         file: currentFile,
     };
+    // Only a use that carries a value somewhere can be asked "when?".
+    if (currentFeedTargets.length > 0 || inReturnStatement) {
+        const when = conditionsHere();
+        if (when.length > 0) use.when = when;
+    }
+    return use;
 }
 
 export function collectVariables(
@@ -1692,10 +1769,29 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     // before the body that uses them. `right` goes first, outside the loop's
     // scope: in `for (const path of paths)` it is read before `path` exists.
     if (node.type === "ForOfStatement" || node.type === "ForInStatement") {
-        walkVariables(node.right, results, stack);
         const scoped = opensScope(node.left);
-        if (scoped) pushScope("for", stack);
-        walkVariables(node.left, results, stack);
+        // `for (const x of xs)`: each x is an element of xs, so xs feeds x.
+        // The names are made before `right` is walked, so it can feed them,
+        // and only put in scope after — `right` is read outside the loop.
+        const loopVars: Binding[] = [];
+        if (node.type === "ForOfStatement" && scoped && node.left.type === "VariableDeclaration") {
+            for (const decl of node.left.declarations) collectPatternNames(decl.id, loopVars, "variable", node.left.kind);
+        }
+        if (loopVars.length > 0) {
+            const previous = currentFeedTargets;
+            const previousInferred = currentFeedsInferred;
+            currentFeedTargets = loopVars;
+            currentFeedsInferred = false;
+            walkVariables(node.right, results, stack);
+            currentFeedTargets = previous;
+            currentFeedsInferred = previousInferred;
+            pushScope("for", stack);
+            stack[stack.length - 1]!.declarations.push(...loopVars);
+        } else {
+            walkVariables(node.right, results, stack);
+            if (scoped) pushScope("for", stack);
+            walkVariables(node.left, results, stack);
+        }
         walkVariables(node.body, results, stack);
         if (scoped) popScope(results, stack);
         return;
