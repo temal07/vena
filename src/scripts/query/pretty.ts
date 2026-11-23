@@ -1,7 +1,7 @@
 /**
  * pretty.ts — the trace laid out for a person reading it in a terminal.
  *
- * The plain format (formatTrace in query.ts) is what agents read, and the
+ * The plain format (formatTrace in plain.ts) is what agents read, and the
  * benchmark was tuned against it, so it stays as it is. This one answers the
  * same question for a person:
  *
@@ -18,10 +18,8 @@
  */
 import { relative } from "path";
 import { readFileSync } from "fs";
-import {
-    hopSites, joinConditions,
-    type Graph, type GraphEdge, type GraphIndex, type GraphNode, type Occurrence, type TraceResult, type TraceStep,
-} from "./query";
+import type { Graph, GraphEdge, GraphIndex, GraphNode, Occurrence, TraceResult, TraceStep } from "./graph";
+import { hopSites, joinConditions } from "./conditions";
 
 export type PrettyOptions = {
     direction: "forward" | "backward";

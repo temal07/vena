@@ -44,10 +44,10 @@ In order, per `NOTES.md` → *Next up*:
  step 3: flatten declarations into nodes ──► step 4: turn feeds into edges
        │
        ▼
- graph.json ──► vena-trace (query.ts)
+ graph.json ──► vena-trace (query/)
 ```
 
-`analyse.ts` runs steps 0–4 and returns the graph plus everything it couldn't do. `flow.ts` (the `vena` CLI) writes the graph to disk and prints those reports. `query.ts` (`vena-trace`) reads the graph back and never re-runs the analysis.
+`analyse.ts` runs steps 0–4 and returns the graph plus everything it couldn't do. `flow.ts` (the `vena` CLI) writes the graph to disk and prints those reports. `query/` (`vena-trace`) reads the graph back and never re-runs the analysis.
 
 ## Node identity
 
@@ -162,7 +162,7 @@ The cross-file linkage rate is `linked / (linked + noFile + noDeclaration)`. `un
 
 `vena` writes the graph as compact JSON. For scale: Hono's 309 files take about 1 s and produce 22 MB, and vscode's 8,144 files take 23 s and produce 1.2 GB. The second figure is why the MCP server needs an index instead of reading the whole file.
 
-## Query layer (`query.ts`)
+## Query layer (`query/`)
 
 `indexGraph` builds five lookups: node by id, outgoing edges, incoming edges, a reverse map of `returns` (from a declaration to the functions that return it), and the function that owns each parameter.
 

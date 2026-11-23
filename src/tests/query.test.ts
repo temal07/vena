@@ -17,7 +17,7 @@ import {
     type Graph,
     type GraphNode,
 } from '../scripts/query';
-import { formatPretty, isTestFile } from '../scripts/pretty';
+import { formatPretty, isTestFile } from '../scripts/query/pretty';
 
 /* -------------------------------------------------------------- fixtures */
 
