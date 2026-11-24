@@ -1,0 +1,161 @@
+/**
+ * Traversal: forward and backward, depth and size limits, inferred hops,
+ * shapes, and values stored under one property of an object.
+ */
+import { expect, test } from 'bun:test';
+import { rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { analyse } from '../../scripts/analyse';
+import { formatTrace, type Graph, indexGraph, resolveTarget, traverse } from '../../scripts/query';
+import { GRAPH, GRAPH_FN, GRAPH_INF, names, occ, oidcGraph, reached } from './helpers';
+
+/* -------------------------------------------------------------- traversal */
+
+test("traverse: forward follows outgoing edges downstream", () => {
+    const start = resolveTarget(GRAPH, "a.ts:x")[0]!;
+    const result = traverse(GRAPH, indexGraph(GRAPH), start);
+    expect(names(GRAPH, result.steps)).toEqual(["x", "y", "shared"]);
+});
+
+test("traverse: backward follows the same edges upstream", () => {
+    const start = resolveTarget(GRAPH, "a.ts:shared")[0]!;
+    const result = traverse(GRAPH, indexGraph(GRAPH), start, { direction: "backward" });
+    expect(names(GRAPH, result.steps)).toEqual(["shared", "y", "x"]);
+});
+
+test("traverse: backward from an isolated node returns only itself", () => {
+    const start = resolveTarget(GRAPH, "b.ts:shared")[0]!;
+    const result = traverse(GRAPH, indexGraph(GRAPH), start, { direction: "backward" });
+    expect(names(GRAPH, result.steps)).toEqual(["shared"]);
+});
+
+test("traverse: forward hops to functions that return the node", () => {
+    const start = resolveTarget(GRAPH_FN, "a.ts:y")[0]!;
+    const result = traverse(GRAPH_FN, indexGraph(GRAPH_FN), start);
+    expect(names(GRAPH_FN, result.steps)).toContain("f");
+});
+
+test("traverse: backward from a function steps into what it returns", () => {
+    // The mirror of the hop above, and it reads `returns` off the node rather
+    // than needing the inverted map forward uses.
+    const start = resolveTarget(GRAPH_FN, "a.ts:f")[0]!;
+    const result = traverse(GRAPH_FN, indexGraph(GRAPH_FN), start, { direction: "backward" });
+    expect(names(GRAPH_FN, result.steps)).toEqual(["f", "y", "x"]);
+});
+
+test("traverse: maxDepth bounds the walk and says so", () => {
+    const start = resolveTarget(GRAPH, "a.ts:x")[0]!;
+    const result = traverse(GRAPH, indexGraph(GRAPH), start, { maxDepth: 1 });
+    expect(names(GRAPH, result.steps)).toEqual(["x", "y"]);
+    expect(result.depthLimited).toBe(true);
+});
+
+test("traverse: maxNodes caps lines emitted and sets truncated", () => {
+    const start = resolveTarget(GRAPH, "a.ts:x")[0]!;
+    const result = traverse(GRAPH, indexGraph(GRAPH), start, { maxNodes: 2 });
+    expect(result.steps).toHaveLength(2);
+    expect(result.truncated).toBe(true);
+});
+
+test("traverse: an unbounded walk reports neither limit", () => {
+    const start = resolveTarget(GRAPH, "a.ts:x")[0]!;
+    const result = traverse(GRAPH, indexGraph(GRAPH), start);
+    expect(result.truncated).toBe(false);
+    expect(result.depthLimited).toBe(false);
+});
+
+test("traverse: inferred edges are followed by default and flagged on the step", () => {
+    const start = resolveTarget(GRAPH_INF, "a.ts:x")[0]!;
+    const result = traverse(GRAPH_INF, indexGraph(GRAPH_INF), start);
+    expect(names(GRAPH_INF, result.steps)).toEqual(["x", "y", "shared"]);
+    // The flag describes the hop taken, so it lands on the step it produced.
+    expect(result.steps.map((s) => s.inferred === true)).toEqual([false, false, true]);
+});
+
+test("traverse: --strict stops at an inferred edge", () => {
+    const start = resolveTarget(GRAPH_INF, "a.ts:x")[0]!;
+    const result = traverse(GRAPH_INF, indexGraph(GRAPH_INF), start, { strict: true });
+    expect(names(GRAPH_INF, result.steps)).toEqual(["x", "y"]);
+});
+
+test("traverse: --strict applies backward too", () => {
+    const start = resolveTarget(GRAPH_INF, "a.ts:shared")[0]!;
+    expect(names(GRAPH_INF, traverse(GRAPH_INF, indexGraph(GRAPH_INF), start, {
+        direction: "backward",
+    }).steps)).toEqual(["shared", "y", "x"]);
+    expect(names(GRAPH_INF, traverse(GRAPH_INF, indexGraph(GRAPH_INF), start, {
+        direction: "backward", strict: true,
+    }).steps)).toEqual(["shared"]);
+});
+
+test("formatTrace: marks inferred hops and leaves proven ones unmarked", () => {
+    const start = resolveTarget(GRAPH_INF, "a.ts:x")[0]!;
+    const lines = formatTrace(GRAPH_INF, traverse(GRAPH_INF, indexGraph(GRAPH_INF), start));
+    expect(lines[1]).not.toContain("~inferred");
+    expect(lines[2]).toContain("~inferred");
+});
+
+test("traverse: a cycle terminates and is marked as revisited", () => {
+    const cyclic: Graph = {
+        ...GRAPH,
+        edges: [
+            { source: "/p/a.ts:0", target: "/p/a.ts:10", occurrences: occ("const y = x") },
+            { source: "/p/a.ts:10", target: "/p/a.ts:0", occurrences: occ("x = y") },
+        ],
+    };
+    const start = resolveTarget(cyclic, "a.ts:x")[0]!;
+    const result = traverse(cyclic, indexGraph(cyclic), start);
+    expect(names(cyclic, result.steps)).toEqual(["x", "y", "x"]);
+    expect(result.steps.at(-1)!.revisited).toBe(true);
+});
+
+/* --------------------------------------------------------------- shapes */
+
+// A trace says what arrives at each hop, not only where: `-> [part]` for one
+// property of the value, `[computed]` for something new made from it.
+test("formatTrace: each hop is labelled with what arrives", async () => {
+    const dir = `${tmpdir()}/vena-shape-${crypto.randomUUID()}`;
+    await Bun.write(`${dir}/a.ts`, [
+        "const share = { id: 1, name: 'x' }",   // 1
+        "const id = share.id",                  // 2
+        "const label = `#${id}`",               // 3
+        "const same = share",                   // 4
+    ].join("\n"));
+    const { graph } = await analyse(dir);
+    await rm(dir, { recursive: true, force: true });
+    const start = resolveTarget(graph, "a.ts:1")[0]!;
+    const lines = formatTrace(graph, traverse(graph, indexGraph(graph), start));
+    expect(lines.some((l) => l.includes("-> [part .id] via") && l.includes("id [variable]"))).toBe(true);
+    // Step 3: a computed hop shows the expression that computed it.
+    expect(lines.some((l) => l.includes("-> [computed: `#${id}`] via") && l.includes("label [variable]"))).toBe(true);
+    expect(lines.some((l) => /-> via .* same \[variable\]/.test(l))).toBe(true);
+});
+
+/* ------------------------------------------- object properties in traces */
+
+test("traverse: a value stored under one property doesn't come out through another", async () => {
+    const graph = await oidcGraph();
+    const fromAuth = reached(graph, "a.ts:7");
+    expect(fromAuth).toContain("endpoints@1");
+    expect(fromAuth).not.toContain("p@2");
+    expect(fromAuth).not.toContain("u@3");
+    // The whole object passed on still holds it.
+    expect(fromAuth).toContain("all@4");
+    const fromInfo = reached(graph, "a.ts:8");
+    expect(fromInfo).toContain("u@3");
+    expect(fromInfo).not.toContain("p@2");
+});
+
+test("traverse: backward, a property read comes only from what was stored under it", async () => {
+    const graph = await oidcGraph();
+    const intoU = reached(graph, "a.ts:3", "backward");
+    expect(intoU).toContain("info@8");
+    expect(intoU).not.toContain("auth@7");
+});
+
+test("formatTrace: hops name the property", async () => {
+    const graph = await oidcGraph();
+    const lines = formatTrace(graph, traverse(graph, indexGraph(graph), resolveTarget(graph, "a.ts:8")[0]!));
+    expect(lines.some((l) => l.includes("[contained .userInfoURL]"))).toBe(true);
+    expect(lines.some((l) => l.includes("[part .userInfoURL]"))).toBe(true);
+});
