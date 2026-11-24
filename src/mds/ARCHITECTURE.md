@@ -47,7 +47,7 @@ In order, per `NOTES.md` → *Next up*:
  graph.json ──► vena-trace (query/)
 ```
 
-`analyse.ts` runs steps 0–4 and returns the graph plus everything it couldn't do. `flow.ts` (the `vena` CLI) writes the graph to disk and prints those reports. `query/` (`vena-trace`) reads the graph back and never re-runs the analysis.
+`analyse/` runs steps 0–4 and returns the graph plus everything it couldn't do. `flow.ts` (the `vena` CLI) writes the graph to disk and prints those reports. `query/` (`vena-trace`) reads the graph back and never re-runs the analysis.
 
 ## Node identity
 
@@ -119,7 +119,7 @@ The walker records what each file publishes:
 
 Re-export statements are not walked for uses, since their names belong to another file.
 
-## Cross-file linking (`analyse.ts`)
+## Cross-file linking (`analyse/`)
 
 ### Which file an import names
 

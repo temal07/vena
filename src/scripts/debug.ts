@@ -1,7 +1,7 @@
 /**
  * debug.ts — no-CLI runner for the analysis pipeline, for local iteration.
  *
- * Runs the same `analyse()` (analyse.ts) that the `vena` CLI runs and dumps
+ * Runs the same `analyse()` (analyse/) that the `vena` CLI runs and dumps
  * the result as JSON, with everything CLI/server-shaped left out — no argv
  * parsing, no `process.exit`, no file written.
  * Exists so a new engine.ts feature can be exercised against `../tests` (or

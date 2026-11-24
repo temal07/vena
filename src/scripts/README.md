@@ -13,7 +13,7 @@ If you're new to this codebase, read the files in this order:
 | --- | --- | --- |
 | 1 | [`types.ts`](./types.ts) | The data model (`Binding`, `Use`, `Scope`, `Results`). Read this first — everything else is built on it. |
 | 2 | [`engine.ts`](./engine.ts) | The AST walker. One file in, one `Results` out. This is where the actual analysis happens. |
-| 3 | [`analyse.ts`](./analyse.ts) | The project-wide pipeline: walk every file, link imports across files, flatten to nodes, turn `feeds` into edges. A directory path in, a `Graph` out — no I/O beyond reading source. |
+| 3 | [`analyse/`](./analyse/) | The project-wide pipeline: walk every file, link imports across files, flatten to nodes, turn `feeds` into edges. A directory path in, a `Graph` out — no I/O beyond reading source. `index.ts` (`analyse()` itself), `files.ts` (which files count), `config.ts` (tsconfig path aliases), `imports.ts` (linking imports, following re-exports). |
 | 4 | [`flow.ts`](./flow.ts) | The `vena` CLI — analyses the working directory with `analyse()` and writes `graph.json`. |
 | 5 | [`query/`](./query/) | The `vena-trace` CLI — reads `graph.json` and traces a value forward or backward. `graph.ts` (shapes and index), `address.ts` (targets), `traverse.ts` (the walk), `conditions.ts`, `plain.ts` (agent layout), `pretty.ts` (readable layout), `cli.ts` (flags and `main`). |
 | — | [`tree.ts`](./tree.ts) | Dev utility: dumps the raw parser AST for a fixture file. Useful when adding a new node-type case to `engine.ts`. |
@@ -35,7 +35,7 @@ If you're new to this codebase, read the files in this order:
                               ▼
                      Results { declarations: Binding[] }
                               │
-            (analyse.ts, across every file in the project)
+            (analyse/, across every file in the project)
                               │
         ┌─────────────────────┼─────────────────────────┐
         ▼                     ▼                          ▼
