@@ -12,7 +12,7 @@ If you're new to this codebase, read the files in this order:
 | Order | File | What it is |
 | --- | --- | --- |
 | 1 | [`types.ts`](./types.ts) | The data model (`Binding`, `Use`, `Scope`, `Results`). Read this first — everything else is built on it. |
-| 2 | [`engine/`](./engine/) | The AST walker. One file in, one `Results` out. This is where the actual analysis happens. `collect.ts` (entry point), `walk.ts` (the walk), `state.ts` (what it remembers per file), `scope.ts`, `uses.ts`, `params.ts`, `classes.ts`, `shapes.ts`, `conditions.ts`, `calls.ts`, `trace-hook.ts`. |
+| 2 | [`engine/`](./engine/) | The AST walker. One file in, one `Results` out. This is where the actual analysis happens. `collect.ts` (entry point), `walk.ts` (the walk: one check per node type, in order), `nodes/` (one handler per node type: declarations, modules, control, functions, classes, expressions, typescript), `state.ts` (what it remembers per file), `scope.ts`, `uses.ts`, `params.ts`, `classes.ts`, `shapes.ts`, `conditions.ts`, `calls.ts`, `trace-hook.ts`. |
 | 3 | [`analyse/`](./analyse/) | The project-wide pipeline: walk every file, link imports across files, flatten to nodes, turn `feeds` into edges. A directory path in, a `Graph` out — no I/O beyond reading source. `index.ts` (`analyse()` itself), `files.ts` (which files count), `config.ts` (tsconfig path aliases), `imports.ts` (linking imports, following re-exports). |
 | 4 | [`flow.ts`](./flow.ts) | The `vena` CLI — analyses the working directory with `analyse()` and writes `graph.json`. |
 | 5 | [`query/`](./query/) | The `vena-trace` CLI — reads `graph.json` and traces a value forward or backward. `graph.ts` (shapes and index), `address.ts` (targets), `traverse.ts` (the walk), `conditions.ts`, `plain.ts` (agent layout), `pretty.ts` (readable layout), `cli.ts` (flags and `main`). |
@@ -99,7 +99,7 @@ bun run src/scripts/debug.ts
 ## Extending the engine
 
 Adding support for a new syntax form generally means adding one more
-`if (node.type === "...")` branch to `walkNode` in `engine/walk.ts`. Two
+`if (node.type === "...")` handler in `engine/nodes/` and a check for it in `walkNode` (`engine/walk.ts`). Two
 things to get right:
 
 - **Declare vs. resolve.** If the branch introduces a new binding, push it
