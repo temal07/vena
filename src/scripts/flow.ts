@@ -34,6 +34,16 @@ if (outArg === "--help" || outArg === "-h") {
 
 const projectDir = process.cwd();
 
+/** 840ms, 1.4s, 2m 05s — short enough to read at a glance. */
+function duration(ms: number): string {
+    if (ms < 999.5) return `${Math.round(ms)}ms`;
+    // Cut where the rounding would print 60.0s.
+    if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`;
+    const s = Math.round(ms / 1000);
+    return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
+const started = performance.now();
 const { graph, filesAnalysed, skipped, unlinkedImports } = await analyse(projectDir);
 // Left compact deliberately — indenting this graph costs ~45% more bytes
 // (16.2MB vs 11.2MB on this repo), and nothing reads it by eye. Use `jq . graph.json` when you do need to.
@@ -42,7 +52,8 @@ const graphJson = JSON.stringify(graph);
 // Write the graph to a JSON file.
 const outPath = resolve(process.cwd(), outArg ?? "graph.json");
 await Bun.write(outPath, graphJson);
-console.log(`vena: analysed ${filesAnalysed} files.`);
+const elapsed = performance.now() - started;
+console.log(`vena: analysed ${filesAnalysed} files in ${duration(elapsed)}.`);
 // Every skipped file is a hole in the graph. Saying so here is the whole point
 // of collecting them — a graph that is quietly missing a file looks exactly
 // like a graph where that file had nothing to contribute. First few only, since

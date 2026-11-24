@@ -28,7 +28,7 @@ cd your-project
 vena [output.json]
 ```
 
-vena scans for `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` files, analyzes them, and writes the graph to `graph.json` (or the path you pass). It reports any files it couldn't parse, any in-project imports it couldn't link, and how many edges are proven versus inferred.
+vena scans for `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` files, analyzes them, and writes the graph to `graph.json` (or the path you pass). It reports how long the build took, any files it couldn't parse, any in-project imports it couldn't link, and how many edges are proven versus inferred.
 
 ### 2. Trace a value
 
