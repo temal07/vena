@@ -35,7 +35,7 @@ In order, per `NOTES.md` → *Next up*:
  working directory
        │  step 0: glob, filter (isProjectSource), read tsconfig paths
        ▼
- parse each file ──► walk it (engine.ts) ──► Results per file
+ parse each file ──► walk it (engine/)   ──► Results per file
        │  step 1                                   │
        ▼                                           ▼
  step 2: link imports across files      step 2b: patch deferred call feeds
@@ -53,7 +53,7 @@ In order, per `NOTES.md` → *Next up*:
 
 Every declaration is identified by `file:start`, its absolute path plus its character offset. That pair is unique across the project, so it is both the graph's node id and the way a feed names its target. A **negative** start means "not resolved yet" (see *Imported callees* below). No real declaration can have a negative start.
 
-## The walk (`engine.ts`)
+## The walk (`engine/`)
 
 `collectVariables` walks one file's AST once, recursively, and produces a `Results`. That holds the file's declarations, each with its uses attached, plus the file's export table, its re-exports, lookup counts, and the call sites it had to defer.
 
