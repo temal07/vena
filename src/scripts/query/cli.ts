@@ -11,12 +11,14 @@ import {
 import { nearestNamed, resolveLine, resolveTarget, where } from "./address";
 import { traverse } from "./traverse";
 import { formatTrace } from "./plain";
+import { tmpdir } from "os";
+import { join } from "path";
 
 const USAGE =
     "vena-trace — follow one value through a graph built by `vena`.\n" +
     "\n" +
     "Usage: vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]\n" +
-    "                  [--plain | --pretty] [--tests]\n" +
+    "                  [--plain | --pretty] [--tests] [--open | --html FILE]\n" +
     "  <target>      what to trace: file:line (`compose.ts:38`), file:name\n" +
     "                (`compose.ts:res`), file:line:name (`compose.ts:38:res`), or\n" +
     "                a bare name (`res`). Ambiguous input lists the matches with\n" +
@@ -31,6 +33,8 @@ const USAGE =
     "  --plain       one hop per line, every label spelled out (the default when\n" +
     "                piped, which is how agents read it)\n" +
     "  --tests       show hops into test files (the readable layout folds them)\n" +
+    "  --open        show the trace as a flow diagram in your browser\n" +
+    "  --html FILE   write that page to FILE instead of opening it\n" +
     "\n" +
     "Output marked `~inferred` passed through a call vena could not resolve, so the\n" +
     "hop is assumed rather than proven. `--strict` omits those.\n" +
@@ -43,8 +47,8 @@ const USAGE =
     "property, or with the whole object.";
 
 /** Flags carry a value or they don't; one set can't drive both cases. */
-const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s", "--plain", "--pretty", "--tests"]);
-const VALUE_FLAGS = new Set(["--depth", "-d", "--max", "-m"]);
+const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s", "--plain", "--pretty", "--tests", "--open"]);
+const VALUE_FLAGS = new Set(["--depth", "-d", "--max", "-m", "--html"]);
 
 export type ParsedArgs = {
     positionals: string[];
@@ -55,6 +59,10 @@ export type ParsedArgs = {
     /** Readable layout or the plain one; undefined means decide by terminal. */
     pretty?: boolean;
     tests: boolean;
+    /** Show the trace as a page in the browser. */
+    open: boolean;
+    /** Write the page here instead (and don't open it). */
+    html?: string;
 };
 
 /**
@@ -71,6 +79,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
     let strict = false;
     let pretty: boolean | undefined;
     let tests = false;
+    let open = false;
+    let html: string | undefined;
 
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i]!;
@@ -85,6 +95,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
             else if (arg === "--plain") pretty = false;
             else if (arg === "--pretty") pretty = true;
             else if (arg === "--tests") tests = true;
+            else if (arg === "--open") open = true;
             else strict = true;
             continue;
         }
@@ -95,6 +106,12 @@ export function parseArgs(argv: string[]): ParsedArgs {
         // positive integer — otherwise `--depth --back` silently eats the next
         // flag and `--depth` alone silently means NaN.
         const raw = argv[i + 1];
+        if (arg === "--html") {
+            if (raw === undefined || raw.startsWith("-")) throw new Error("--html needs a file path");
+            html = raw;
+            i++;
+            continue;
+        }
         if (raw === undefined) throw new Error(`${arg} needs a number`);
         if (!/^\d+$/.test(raw) || Number(raw) < 1) throw new Error(`${arg} needs a positive integer, got ${raw}`);
         if (arg === "--depth" || arg === "-d") maxDepth = Number(raw);
@@ -102,7 +119,16 @@ export function parseArgs(argv: string[]): ParsedArgs {
         i++;
     }
 
-    return { positionals, direction, maxDepth, maxNodes, strict, pretty, tests };
+    if (open && html !== undefined) throw new Error("use --open or --html FILE, not both");
+    return { positionals, direction, maxDepth, maxNodes, strict, pretty, tests, open, html };
+}
+
+/** Hand a file to whatever opens files on this system. */
+function openInBrowser(path: string): void {
+    const command = process.platform === "darwin" ? ["open", path]
+        : process.platform === "win32" ? ["cmd", "/c", "start", "", path]
+        : ["xdg-open", path];
+    Bun.spawn(command, { stdout: "ignore", stderr: "ignore" }).unref();
 }
 
 async function main(): Promise<void> {
@@ -158,6 +184,21 @@ async function main(): Promise<void> {
         maxNodes: args.maxNodes,
         strict: args.strict,
     };
+    /** `--open` / `--html`: the trace as a page instead of text. */
+    const page = args.open || args.html !== undefined
+        ? async (result: TraceResult, address: string) => {
+            const { formatHtml } = await import("./html");
+            const html = formatHtml(graph, index, result, { direction: args.direction, tests: args.tests, target: address });
+            const out = args.html ?? join(tmpdir(), "vena-trace", `${address.replace(/[^\w.-]+/g, "_")}${args.direction === "backward" ? "_back" : ""}.html`);
+            await Bun.write(out, html);
+            if (args.html !== undefined) {
+                console.log(`vena-trace: wrote ${out}`);
+                return;
+            }
+            openInBrowser(out);
+            console.log(`vena-trace: opened ${out}`);
+        }
+        : undefined;
 
     // `file:line:name` with the line a little off: the name decides.
     if (starts.length === 0) {
@@ -196,6 +237,11 @@ async function main(): Promise<void> {
             console.log(`vena-trace: nothing is declared on ${target} and nothing flows through it; tracing the values it reads:`);
             from = line.used;
         }
+        if (page && from[0]) {
+            if (from.length > 1) console.log(`vena-trace: showing the first; the page shows one trace at a time.`);
+            await page(traverse(graph, index, from[0], options), `${where(graph, from[0])}:${from[0].name}`);
+            return;
+        }
         for (const start of from) {
             console.log("");
             for (const text of render(traverse(graph, index, start, options))) console.log(text);
@@ -214,6 +260,10 @@ async function main(): Promise<void> {
 
     const result = traverse(graph, index, starts[0]!, options);
 
+    if (page) {
+        await page(result, `${where(graph, starts[0]!)}:${starts[0]!.name}`);
+        return;
+    }
     for (const line of render(result)) console.log(line);
 }
 
