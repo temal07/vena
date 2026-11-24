@@ -2,9 +2,9 @@
 
 Formerly named 'flowdata', it traces how data flows through a TypeScript/JavaScript codebase, and lets you trace any value forward or backward from the terminal.
 
-Run it in a project and vena parses every file, resolves scope, links uses to declarations across files (following re-exports and tsconfig `paths` aliases), and follows values as they flow from one variable into another. Then ask where any value came from, or where it ends up.
+Run it in a project and vena parses every file, resolves scope, links uses to declarations across files (following re-exports and tsconfig `paths` aliases), and follows values as they flow from one variable into another. Then ask where any value came from, or where it ends up, and under what conditions.
 
-Pain point it solves: As the codebase for my project, Resurface, grew, it eventually became harder for me to create a mental map in my head of all the input/output data. So, I started this project and am actively working on it. 
+Pain point it solves: As the codebase for my project, Resurface, grew, it eventually became harder for me to create a mental map in my head of all the input/output data. With AI agents writing more and more of the code, that map gets lost faster. So, I started this project and am actively working on it.
 
 <!-- ![vena graph](./docs/demo.png) -->
 
@@ -16,35 +16,87 @@ Requires [Bun](https://bun.sh).
 git clone https://github.com/temal07/vena
 cd vena
 bun install
+bun link        # puts `vena` and `vena-trace` on your PATH
 ```
 
 ## Usage
 
-### Build the graph
+### 1. Build the graph
 
 ```bash
+cd your-project
 vena [output.json]
 ```
 
-Run from the project directory. vena scans for `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` files, analyzes them, and writes the graph to `graph.json` (or the path you pass). It reports any files it couldn't parse, any in-project imports it couldn't link, and how many edges are proven versus inferred.
+vena scans for `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` files, analyzes them, and writes the graph to `graph.json` (or the path you pass). It reports any files it couldn't parse, any in-project imports it couldn't link, and how many edges are proven versus inferred.
 
-### Trace a value from the terminal
+### 2. Trace a value
 
 ```bash
 vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]
+                                 [--plain | --pretty] [--tests]
 ```
 
-`<target>` is `file:line` (`compose.ts:38`) or `file:name` (`compose.ts:res`). A bare name works too, but names collide — if several match, vena lists them with addresses you can paste straight back.
+`<target>` can be:
 
-```bash
-# where does this value end up?
-vena-trace utils/filepath.ts:14 graph.json
+| Form | Example | Means |
+| --- | --- | --- |
+| `file:line:name` | `imports.ts:25:candidate` | the declaration named `candidate` on that line (the most precise form) |
+| `file:line` | `compose.ts:38` | whatever is declared on that line, or the flow through the line if nothing is |
+| `file:name` | `compose.ts:res` | the declaration with that name in that file |
+| `name` | `res` | any declaration with that name |
 
-# where did it come from?
-vena-trace compose.ts:38 graph.json --back
+If several declarations match, vena traces the first and lists the others with addresses you can paste straight back. If the line in a `file:line:name` is a little off, it picks the nearest declaration with that name.
+
+By default vena-trace answers **where does this value go?** `--back` asks **where did it come from?**
+
+#### In a terminal: the readable layout
+
+```
+$ vena-trace imports.ts:25:candidate --depth 3
+
+candidate  variable · src/scripts/analyse/imports.ts:25
+  = base + extension
+
+  made from
+    extension  variable  :24
+               = one of IMPORT_EXTENSIONS
+               from IMPORT_EXTENSIONS :8 = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+    base       param of resolveImport()  :17
+               passed in as source :111 · candidate src/scripts/analyse/index.ts:150 · binding.source src/scripts/analyse/index.ts:255
+
+Where it goes  · 3 places in 2 files, +1 in tests (--tests)
+└─ returned by resolveImport()  :26
+   │  only if not files.has(base) and files.has(candidate)
+   ├─ next  :111  = resolveImport(source, analysedFiles)
+   │  │  only if source
+   │  ├─ into resolveExportedName(file)  :82
+   │  │     only if next
+   │  └─ returned by follow()  :112
+   │        only if next
+   └─ resolvedSource  src/scripts/analyse/index.ts:255  = resolveImport(binding.source!, analysedFiles)
+      │  only if binding.kind === "import"
+      └─ into resolveExportedName(file)  src/scripts/analyse/imports.ts:82
+            only if resolvedSource
 ```
 
+It shows:
+
+- **what the value is made from**, one step further back, so you can see what `base` and `extension` are;
+- **where the value goes**, as a tree;
+- **the conditions** each step happens under.
+
+To keep it short:
+
+- a file name is written only when it changes;
+- a branch that was already shown is pointed back to rather than repeated;
+- steps into test files are folded into a count (`--tests` shows them).
+
+#### Piped, or with `--plain`: the layout agents read
+
 ```
+$ vena-trace compose.ts:38 --back --plain
+
 res [variable] (compose.ts:38)
   <- via `res = await onError(err, context)` err [catch] (compose.ts:52) ~inferred
   <- via `res = await handler(context, () => dispatch(i + 1))` handler [variable] (compose.ts:40)
@@ -53,33 +105,89 @@ res [variable] (compose.ts:38)
   <- via `res = await onNotFound(context)` onNotFound [param] (compose.ts:18)
 ```
 
-Hops marked `~inferred` are assumed rather than proven — the value passed through a call vena could not resolve, so it treats that call as transparent. `--strict` drops them and traces only proven edges. `--depth` and `--max` bound the output, and say so when they fire.
+This layout puts one step on each line and spells out every label. It's the default whenever the output isn't going to a terminal, which is how an AI agent running vena-trace sees it.
+
+#### Flags
+
+| Flag | Does |
+| --- | --- |
+| `--back` | trace backward: where did this value come from? |
+| `--strict` | proven steps only. A step marked `~inferred` passed through a call vena couldn't resolve, so it's assumed rather than proven. |
+| `--depth N` | maximum steps along one path (default 8) |
+| `--max N` | maximum steps printed in total (default 200) |
+| `--pretty` / `--plain` | force the readable or the plain layout |
+| `--tests` | show steps into test files instead of folding them into a count |
+
+## Does it help AI agents?
+
+The benchmark asked models to find every place a value flows to, on two open-source TypeScript repos (Hono and Outline). Each question was run 3 times with vena-trace available and 3 times without.
+
+On **long chains across many files** (5 questions), every model found more of the right places:
+
+| Model | Correct places found, without → with vena | Cost per question |
+| --- | --- | --- |
+| Opus | 88% → 96% | $0.135 → $0.148 |
+| Sonnet | 76% → 85% | $0.054 → $0.039 |
+| Haiku | 80% → 95% | $0.009 → $0.009 |
+
+Haiku with vena beat Opus without it, at about 1/15 of the cost.
+
+On **shorter chains** (10 questions), the models already found nearly everything on their own, and vena added little.
+
+This is a small benchmark, built by the author, so treat it as early evidence. The setup and runner are in [`bench/README.md`](bench/README.md).
 
 ## Where things live
 
 | Path | What's there |
 | --- | --- |
-| [`src/scripts/`](src/scripts/README.md) | The analysis engine itself — AST walker, CLI, dev utilities. **Start with [`src/scripts/README.md`](src/scripts/README.md)** for a guided tour. |
-| [`src/tests/`](src/tests) | The `bun test` suite — engine and query tests, including end-to-end runs of `analyse` on temporary projects — plus a small fixture for the dev utilities. |
-| [`src/mds/`](src/mds) | Project docs: [`NOTES.md`](src/mds/NOTES.md) (living dev notes — feature status, known limitations, deferred issues), [`ARCHITECTURE.md`](src/mds/ARCHITECTURE.md), and [`CLAUDE.md`](src/mds/CLAUDE.md). |
+| [`src/scripts/`](src/scripts/README.md) | The code. **Start with [`src/scripts/README.md`](src/scripts/README.md)** for a guided tour. |
+| `src/scripts/engine/` | Walks one parsed file and records every declaration, every use, and which declarations each use feeds. `walk.ts` is the walk itself; `nodes/` has one handler per kind of syntax. |
+| `src/scripts/analyse/` | The project-wide pipeline: find the files, run the engine on each one, link imports across files, and build the graph. |
+| `src/scripts/query/` | `vena-trace`: reading the graph, resolving a target, the traversal, and the two layouts (`pretty.ts` and `plain.ts`). |
+| `src/scripts/flow.ts` | The `vena` command. |
+| [`src/tests/`](src/tests) | The test suite, by topic: `engine/` and `query/`, each with shared fixtures in `helpers.ts`. |
+| [`bench/`](bench/README.md) | The agent benchmark: questions, answer keys, runner and scorer. |
+| [`src/mds/`](src/mds) | Project docs: [`NOTES.md`](src/mds/NOTES.md) (living dev notes: feature status, known gaps, decisions), [`ARCHITECTURE.md`](src/mds/ARCHITECTURE.md), [`BENCHMARK.md`](src/mds/BENCHMARK.md) and [`CLAUDE.md`](src/mds/CLAUDE.md). |
 
 ## Testing
 
 ```bash
-bun test
+bun test ./src/tests
 ```
+
+Pass the path. A bare `bun test` also picks up the test files inside the benchmark repos under `bench/repos/`.
 
 ## Status
 
 Early and under active development.
 
-**Works today:** multi-file extraction (including JSX), scope resolution with forward references (for uses and for calls), cross-file import linking through re-export chains and tsconfig `paths` aliases, data-flow edges within and across functions (argument → parameter → return → call site), method-call resolution by receiver where it can be known, and forward/backward tracing with `vena-trace` that returns each value only to the call it came through.
+**Works today:**
+- multi-file extraction, including JSX;
+- scope resolution with forward references;
+- cross-file import linking through re-export chains and tsconfig/jsconfig `paths` aliases;
+- data flow within and across functions (argument → parameter → return → call site), where each value comes back out only through the call it went in by;
+- classes:
+  - method calls resolved by receiver, where the receiver's class can be known;
+  - instance fields (`this.x = y`);
+  - constructors through `new` and `super`;
+  - all of the above for classes imported from other files;
+- what arrives at each step (the value itself, a property of it, the value stored inside something, or a call's result), and which property;
+- the conditions a value moves under (`if`, `&&`, early returns);
+- forward and backward tracing with `vena-trace`, in a readable layout for people and a plain one for agents.
 
-**Coming:** flow through object fields (`this.x = y`) and an MCP server for agents. See [`NOTES.md`](src/mds/NOTES.md) for every known gap.
+**Not yet:**
+- CommonJS `require()` / `module.exports`: those files are analysed but not linked to each other.
+- Method calls on untyped plain-JS objects are often left unresolved.
+
+**Next:**
+- a visual view of one trace as a flow diagram;
+- the real values a variable held when your tests ran.
+
+See [`NOTES.md`](src/mds/NOTES.md) for every known gap.
 
 ## Internals
 
-See [ARCHITECTURE.md](./src/mds/ARCHITECTURE.md) for the project-level architecture — what has been shipped, what is currently being worked on, and future plans — and [`src/scripts/README.md`](src/scripts/README.md) for a code-level deep dive into the engine itself.
+See [ARCHITECTURE.md](./src/mds/ARCHITECTURE.md) for the project-level architecture, and [`src/scripts/README.md`](src/scripts/README.md) for a code-level tour of the engine.
 
 ## License
 
