@@ -2,10 +2,6 @@ import type { Binding, Kind, Scope, Results, ReExport, Use, ForeignReceiver, Par
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { resolve, dirname, isAbsolute } from "path";
 import { BUILTIN_METHODS, KNOWN_GLOBALS } from "./globals";
-// loc gives us line numbers, which is off by default in typescript-estree.
-
-// Define the file
-let currentFile = "";
 
 /**
  * Turns a module specifier as written into something `resolveImport` can look
@@ -33,33 +29,175 @@ export type SpecifierResolver = (raw: string, importerFile: string) => string;
 export const relativeSpecifierResolver: SpecifierResolver = (raw, importerFile) =>
     raw.startsWith(".") ? resolve(dirname(importerFile), raw) : raw;
 
-let currentResolveSpecifier: SpecifierResolver = relativeSpecifierResolver;
-
 /**
- * Any identifier reached from here on flows into these, until the setter puts it
- * back. `const a = z` opens [a], so `z` feeds `a`; `console.log(z)` opens nothing,
- * so no edge. Nests — `const a = f(z)` opens [a], then [p] for the argument, so
- * `z` feeds `p` and `f` feeds `a`. Every setter must restore (see gap 5).
- *
- * A list because `const { a, b } = foo()` feeds two. The Identifier branch copies
- * out of it rather than keeping the Binding — why gap 16 patches feeds by value.
+ * Everything the walker remembers while it walks one file. One object rather
+ * than loose module variables so the walker can be split across files: a
+ * module can't assign another module's `let`, but it can set a field.
+ * Reset at the start of each file by collectVariables.
  */
-let currentFeedTargets : Binding[] = [];
+export type EngineState = {
+    /** The file being walked. */
+    currentFile: string;
+    currentResolveSpecifier: SpecifierResolver;
+    /**
+     * Any identifier reached from here on flows into these, until the setter puts it
+     * back. `const a = z` opens [a], so `z` feeds `a`; `console.log(z)` opens nothing,
+     * so no edge. Nests — `const a = f(z)` opens [a], then [p] for the argument, so
+     * `z` feeds `p` and `f` feeds `a`. Every setter must restore (see gap 5).
+     *
+     * A list because `const { a, b } = foo()` feeds two. The Identifier branch copies
+     * out of it rather than keeping the Binding — why gap 16 patches feeds by value.
+     */
+    currentFeedTargets: Binding[];
+    /**
+     * Qualifies `currentFeedTargets`: true when we reached them by passing through a
+     * call whose callee never resolved, so the flow is assumed rather than proven
+     * (gap 18). Travels with the targets — every save/restore of one must save and
+     * restore the other, or an edge gets labelled by whatever the last unrelated
+     * call happened to leave behind.
+     */
+    currentFeedsInferred: boolean;
+    // Define the function the walker is currently in.
+    currentFunction: Binding | null;
+    // Define whether we're in a ReturnStatement or not.
+    inReturnStatement: boolean;
+    pendingUses: PendingUse[];
+    pendingCalls: PendingCall[];
+    pendingCallees: PendingCallee[];
+    pendingTargets: PendingTarget[];
+    /**
+     * Class bookkeeping for gap 1. `classStack` holds the classes being walked, so a
+     * method knows which one it belongs to. `thisClass` is what `this` refers to
+     * right now: the class inside its body and methods, kept by arrows, and cleared
+     * by any other function, which gets a `this` of its own.
+     */
+    classStack: number[];
+    thisClass: number | null;
+    savedThisClasses: (number | null)[];
+    /** Set by MethodDefinition just before walking the method's function. */
+    nextFunctionIsMethod: boolean;
+    /**
+     * Every method in the file, with the scope its class was declared in. Methods
+     * are kept out of the lexical scopes: nothing refers to one by bare name —
+     * `score` alone is never `this.score` — so in a scope they could only ever be
+     * found by mistake (gap 1). Only `o.m()` reads them, through `methodsNamed`.
+     */
+    methodBindings: { binding: Binding; scope: Scope }[];
+    /** The superclass a class names in `extends`, when that is a plain name, and
+     *  the scopes visible where it was written — what `this.m()` follows when the
+     *  class doesn't declare `m` itself. Keyed like `classStack`. */
+    classSupers: Map<number, { name: string; chain: Scope[]; }>;
+    /**
+     * Gap 20: instance fields. A field is one node per class and name, and exists
+     * only once something declares or writes it — a class property, a parameter
+     * property, or `this.x =`. A read alone never makes one: `this.render` with no
+     * write is a method or getter, or comes from a class in another file, and
+     * guessing would invent a node.
+     *
+     * Which class a `this.x` belongs to waits for the walk to finish, like every
+     * other name (gap 8): a subclass can read a field its superclass declares
+     * further down the file.
+     */
+    /**
+     * `new C(x)` and `super(x)` call C's constructor. The class's own binding
+     * carries the constructor's parameters, so `new C(x)` resolves exactly like a
+     * plain call `C(x)` — later declarations (gap 19) and imports (gap 16) included.
+     * Keyed like `classStack`.
+     */
+    classBindings: Map<number, Binding>;
+    /** Each class's own constructor's parameters, when it declares one. */
+    constructorParams: Map<number, { params: Binding[]; slots: ParamSlot[]; }>;
+    /** Fields declared outright, keyed `${class}:${name}`. */
+    declaredFields: Map<string, Binding>;
+    /** Every field name each class declares or writes, keyed by class. */
+    fieldNames: Map<number, Set<string>>;
+    fieldWrites: FieldWrite[];
+    fieldReads: FieldRead[];
+    fieldThroughWrites: FieldThroughWrite[];
+    memberReads: MemberRead[];
+    memberWrites: MemberWrite[];
+    /** Gap 20: member writes whose receiver's class is in another file. Their
+     *  enclosing targets are expanded once the file's placeholders are answered. */
+    pendingForeignWrites: { receiver: ForeignReceiver; member?: string; id: number; fallback: Binding[]; fallbackInferred: boolean }[];
+    /** Functions declared as a function type — `const h: H = (c) => …`,
+     *  `return (c) => …` from a function returning `H` — and that type's name. */
+    functionTypeOf: WeakMap<TSESTree.Node, string>;
+    /** The file's outermost scope, where class names and imports live. */
+    fileScope: Scope | null;
+    /** Every field node of the file, keyed `${class}:${name}` — filled by resolveFields. */
+    resolvedFields: Map<string, Binding>;
+    /**
+     * A shallow copy of the scope stack, shared between every note filed while the
+     * stack is unchanged. Deferring every lookup files a note per identifier, and a
+     * copy each would be the cost. Same length and same top scope means the same
+     * chain: a scope object is pushed once and never re-pushed.
+     */
+    chainCache: { length: number; top: Scope | undefined; chain: Scope[] } | null;
+    /** Counter behind every negative placeholder start in the current file, gap 16
+     *  and gap 19 alike. Shared, because both live in the same `use.feeds` and a
+     *  collision would rewrite one call's argument onto the other's parameter. */
+    placeholderCount: number;
+    /**
+     * The identifier currently being walked as a call's callee, and that call's
+     * start offset. The Identifier branch stamps the offset onto the use, which is
+     * how an edge out of a function knows which call's result it carries.
+     */
+    currentCallee: { identifier: TSESTree.Node; call: number } | null;
+    /**
+     * Tracing hook — null in every normal run, so the whole mechanism costs one
+     * null check per event and nothing else. `trace.ts` sets it to watch a walk
+     * happen step by step.
+     *
+     * These events live in here rather than in trace.ts because they describe
+     * moments *inside* the walk — which scope was open, what the feed target was
+     * — and none of that is visible from outside once `collectVariables` returns.
+     */
+    onTrace: ((event: TraceEvent) => void) | null;
+    traceDepth: number;
+    /** Keys of the `const { a, b: c } = …` being walked, by each name's start. */
+    declaratorKeys: Map<number, string>;
+    /** The nodes being walked, outermost first — what shapeHere reads. */
+    ancestors: TSESTree.Node[];
+};
 
-/**
- * Qualifies `currentFeedTargets`: true when we reached them by passing through a
- * call whose callee never resolved, so the flow is assumed rather than proven
- * (gap 18). Travels with the targets — every save/restore of one must save and
- * restore the other, or an edge gets labelled by whatever the last unrelated
- * call happened to leave behind.
- */
-let currentFeedsInferred = false;
-
-// Define the function the walker is currently in.
-let currentFunction : Binding | null = null;
-
-// Define whether we're in a ReturnStatement or not.
-let inReturnStatement = false;
+export const state: EngineState = {
+    currentFile: "",
+    currentResolveSpecifier: relativeSpecifierResolver,
+    currentFeedTargets: [],
+    currentFeedsInferred: false,
+    currentFunction: null,
+    inReturnStatement: false,
+    pendingUses: [],
+    pendingCalls: [],
+    pendingCallees: [],
+    pendingTargets: [],
+    classStack: [],
+    thisClass: null,
+    savedThisClasses: [],
+    nextFunctionIsMethod: false,
+    methodBindings: [],
+    classSupers: new Map<number, { name: string; chain: Scope[] }>(),
+    classBindings: new Map<number, Binding>(),
+    constructorParams: new Map<number, { params: Binding[]; slots: ParamSlot[] }>(),
+    declaredFields: new Map<string, Binding>(),
+    fieldNames: new Map<number, Set<string>>(),
+    fieldWrites: [],
+    fieldReads: [],
+    fieldThroughWrites: [],
+    memberReads: [],
+    memberWrites: [],
+    pendingForeignWrites: [],
+    functionTypeOf: new WeakMap<TSESTree.Node, string>(),
+    fileScope: null,
+    resolvedFields: new Map<string, Binding>(),
+    chainCache: null,
+    placeholderCount: 0,
+    currentCallee: null,
+    onTrace: null,
+    traceDepth: 0,
+    declaratorKeys: new Map<number, string>(),
+    ancestors: [],
+};
 
 /**
  * A use that did NOT resolve when the walk reached it, held for a
@@ -86,8 +224,6 @@ type PendingUse = {
     inReturnStatement: boolean; // Whether the pending use was in a return statement.
     fn: Binding | null; // Which function the use was in.
 }
-
-let pendingUses: PendingUse[] = [];
 
 /**
  * Every call's callee is resolved after the walk, never during it. During the
@@ -151,12 +287,8 @@ type PendingCall = {
     key?: string;
 };
 
-let pendingCalls: PendingCall[] = [];
-
 /** The method name in `o.m(x)`, resolved with its call rather than as a name. */
 type PendingCallee = { site: CallSite; use: Use; inReturnStatement: boolean; fn: Binding | null };
-
-let pendingCallees: PendingCallee[] = [];
 
 /**
  * The write target of `x = …`, resolved after the walk for the same reason as a
@@ -164,65 +296,10 @@ let pendingCallees: PendingCallee[] = [];
  * `var x` would get the use and an outer `x` the value (gap 8).
  */
 type PendingTarget = { name: string; chain: Scope[]; id: number; fallback: Binding[]; fallbackInferred: boolean };
-
-let pendingTargets: PendingTarget[] = [];
-
-/**
- * Class bookkeeping for gap 1. `classStack` holds the classes being walked, so a
- * method knows which one it belongs to. `thisClass` is what `this` refers to
- * right now: the class inside its body and methods, kept by arrows, and cleared
- * by any other function, which gets a `this` of its own.
- */
-let classStack: number[] = [];
-let thisClass: number | null = null;
-let savedThisClasses: (number | null)[] = [];
-/** Set by MethodDefinition just before walking the method's function. */
-let nextFunctionIsMethod = false;
-
-/**
- * Every method in the file, with the scope its class was declared in. Methods
- * are kept out of the lexical scopes: nothing refers to one by bare name —
- * `score` alone is never `this.score` — so in a scope they could only ever be
- * found by mistake (gap 1). Only `o.m()` reads them, through `methodsNamed`.
- */
-let methodBindings: { binding: Binding; scope: Scope }[] = [];
-
-/** The superclass a class names in `extends`, when that is a plain name, and
- *  the scopes visible where it was written — what `this.m()` follows when the
- *  class doesn't declare `m` itself. Keyed like `classStack`. */
-let classSupers = new Map<number, { name: string; chain: Scope[] }>();
-
-/**
- * Gap 20: instance fields. A field is one node per class and name, and exists
- * only once something declares or writes it — a class property, a parameter
- * property, or `this.x =`. A read alone never makes one: `this.render` with no
- * write is a method or getter, or comes from a class in another file, and
- * guessing would invent a node.
- *
- * Which class a `this.x` belongs to waits for the walk to finish, like every
- * other name (gap 8): a subclass can read a field its superclass declares
- * further down the file.
- */
-/**
- * `new C(x)` and `super(x)` call C's constructor. The class's own binding
- * carries the constructor's parameters, so `new C(x)` resolves exactly like a
- * plain call `C(x)` — later declarations (gap 19) and imports (gap 16) included.
- * Keyed like `classStack`.
- */
-let classBindings = new Map<number, Binding>();
-/** Each class's own constructor's parameters, when it declares one. */
-let constructorParams = new Map<number, { params: Binding[]; slots: ParamSlot[] }>();
-
-/** Fields declared outright, keyed `${class}:${name}`. */
-let declaredFields = new Map<string, Binding>();
-/** Every field name each class declares or writes, keyed by class. */
-let fieldNames = new Map<number, Set<string>>();
 /** `this.x = …` — the write's placeholder id, rewritten to the field. */
 type FieldWrite = { cls: number; name: string; property: TSESTree.Node; id: number };
-let fieldWrites: FieldWrite[] = [];
 /** A read of `this.x`, attached to the field once it is known. */
 type FieldRead = { cls: number; use: Use; inReturnStatement: boolean; fn: Binding | null };
-let fieldReads: FieldRead[] = [];
 /**
  * A write *through* `this.x` — `this.x.push(v)`, `this.x[k] = v`,
  * `(this.x ??= {})[k] = v` — changes what the field holds, so `v` feeds the
@@ -236,44 +313,23 @@ type FieldThroughWrite = {
      *  (`const a = (this.x[k] = v)`); a storing call's result does not. */
     keepFallback: boolean;
 };
-let fieldThroughWrites: FieldThroughWrite[] = [];
 /** `o.x` with `o` not `this` — a field of whichever class `o` turns out to hold. */
 type MemberRead = { object: TSESTree.Node; name: string; use: Use; chain: Scope[]; thisClass: number | null; inReturnStatement: boolean; fn: Binding | null };
-let memberReads: MemberRead[] = [];
 /** `o.x = v` or `o.x[k] = v` with `o` not `this`: the target waits for `o`'s class. */
 type MemberWrite = { left: TSESTree.MemberExpression; chain: Scope[]; thisClass: number | null; id: number; fallback: Binding[]; fallbackInferred: boolean };
-let memberWrites: MemberWrite[] = [];
-/** Gap 20: member writes whose receiver's class is in another file. Their
- *  enclosing targets are expanded once the file's placeholders are answered. */
-let pendingForeignWrites: { receiver: ForeignReceiver; member?: string; id: number; fallback: Binding[]; fallbackInferred: boolean }[] = [];
-/** Functions declared as a function type — `const h: H = (c) => …`,
- *  `return (c) => …` from a function returning `H` — and that type's name. */
-let functionTypeOf = new WeakMap<TSESTree.Node, string>();
-/** The file's outermost scope, where class names and imports live. */
-let fileScope: Scope | null = null;
-/** Every field node of the file, keyed `${class}:${name}` — filled by resolveFields. */
-let resolvedFields = new Map<string, Binding>();
-
-/**
- * A shallow copy of the scope stack, shared between every note filed while the
- * stack is unchanged. Deferring every lookup files a note per identifier, and a
- * copy each would be the cost. Same length and same top scope means the same
- * chain: a scope object is pushed once and never re-pushed.
- */
-let chainCache: { length: number; top: Scope | undefined; chain: Scope[] } | null = null;
 
 function chainOf(stack: Scope[]): Scope[] {
     const top = stack[stack.length - 1];
-    if (chainCache && chainCache.length === stack.length && chainCache.top === top) return chainCache.chain;
-    chainCache = { length: stack.length, top, chain: [...stack] };
-    return chainCache.chain;
+    if (state.chainCache && state.chainCache.length === stack.length && state.chainCache.top === top) return state.chainCache.chain;
+    state.chainCache = { length: stack.length, top, chain: [...stack] };
+    return state.chainCache.chain;
 }
 
 /** A stand-in feed target with a negative start, rewritten after the walk. */
 function placeholder(name: string, call?: number): Binding {
     const target: Binding = {
         name, kind: "param", varType: "N/A",
-        file: currentFile, start: -(++placeholderCount), line: 0, role: "declaration", uses: [],
+        file: state.currentFile, start: -(++state.placeholderCount), line: 0, role: "declaration", uses: [],
     };
     if (call !== undefined) target.call = call;
     return target;
@@ -288,7 +344,7 @@ function receiverOf(object: TSESTree.Node): Receiver {
 /** Every method called `name` visible from `chain` — all of them, not the
  *  nearest, because which class a receiver holds is the open question. */
 function methodsNamed(name: string, chain: Scope[]): Binding[] {
-    return methodBindings
+    return state.methodBindings
         .filter((m) => m.binding.name === name && chain.includes(m.scope))
         .map((m) => m.binding);
 }
@@ -308,7 +364,7 @@ function methodOfClass(cls: number, methods: Binding[]): Binding | undefined {
         const own = methods.filter((m) => m.methodOf === owner);
         if (own.length === 1) return own[0];
         if (own.length > 1) return undefined;
-        const parent = classSupers.get(owner);
+        const parent = state.classSupers.get(owner);
         const holder = parent && lookup(parent.name, parent.chain);
         current = holder?.kind === "class" ? holder.start : undefined;
     }
@@ -382,7 +438,7 @@ function resolveMethod(site: CallSite): MethodAnswer {
 
 /** The class `cls` extends, when that is a class declared in this file. */
 function superclassOf(cls: number): number | undefined {
-    const parent = classSupers.get(cls);
+    const parent = state.classSupers.get(cls);
     const holder = parent && lookup(parent.name, parent.chain);
     return holder?.kind === "class" ? holder.start : undefined;
 }
@@ -394,11 +450,11 @@ function superclassOf(cls: number): number | undefined {
  * `new C(x)` passes through, inferred, as an unknown call does.
  */
 function inheritConstructors(): void {
-    for (const [cls, binding] of classBindings) {
+    for (const [cls, binding] of state.classBindings) {
         const seen = new Set<number>();
         for (let c: number | undefined = cls; c !== undefined && !seen.has(c); c = superclassOf(c)) {
             seen.add(c);
-            const own = constructorParams.get(c);
+            const own = state.constructorParams.get(c);
             if (own) {
                 binding.params = own.params;
                 binding.slots = own.slots;
@@ -450,7 +506,7 @@ function thisFieldOf(expr: TSESTree.Node): string | undefined {
     if (expr.type === "AssignmentExpression" && ["??=", "||=", "&&="].includes(expr.operator)) {
         return thisFieldOf(expr.left);
     }
-    if (expr.type === "MemberExpression" && expr.object.type === "ThisExpression" && !expr.computed && thisClass !== null) {
+    if (expr.type === "MemberExpression" && expr.object.type === "ThisExpression" && !expr.computed && state.thisClass !== null) {
         return fieldNameOf(expr.property);
     }
     return undefined;
@@ -460,13 +516,13 @@ function thisFieldOf(expr: TSESTree.Node): string | undefined {
 function throughWriteTarget(name: string, fallback: Binding[], fallbackInferred: boolean, keepFallback: boolean): Binding {
     const target = placeholder(name);
     target.kind = "field";
-    fieldThroughWrites.push({ cls: thisClass!, name, id: target.start, fallback, fallbackInferred, keepFallback });
+    state.fieldThroughWrites.push({ cls: state.thisClass!, name, id: target.start, fallback, fallbackInferred, keepFallback });
     return target;
 }
 
 function noteFieldName(cls: number, name: string): void {
-    let names = fieldNames.get(cls);
-    if (!names) fieldNames.set(cls, names = new Set());
+    let names = state.fieldNames.get(cls);
+    if (!names) state.fieldNames.set(cls, names = new Set());
     names.add(name);
 }
 
@@ -476,7 +532,7 @@ function declareField(cls: number, name: string, at: TSESTree.Node, results: Res
     const field = makeBinding(at, "declaration", "field");
     field.name = name;
     field.fieldOf = cls;
-    declaredFields.set(`${cls}:${name}`, field);
+    state.declaredFields.set(`${cls}:${name}`, field);
     noteFieldName(cls, name);
     results.declarations.push(field);
     trace("declare", `${name} (field) at offset ${field.start}`);
@@ -495,8 +551,8 @@ function fieldOwner(cls: number, name: string): number | undefined {
     const seen = new Set<number>();
     for (let c: number | undefined = cls; c !== undefined && !seen.has(c); c = superclassOf(c)) {
         seen.add(c);
-        if (declaredFields.has(`${c}:${name}`)) declared = c;
-        if (fieldNames.get(c)?.has(name)) written = c;
+        if (state.declaredFields.has(`${c}:${name}`)) declared = c;
+        if (state.fieldNames.get(c)?.has(name)) written = c;
     }
     return declared ?? written;
 }
@@ -504,12 +560,12 @@ function fieldOwner(cls: number, name: string): number | undefined {
 /** The field `name` of class `cls` (or the class it inherits it from), if any. */
 function existingField(cls: number, name: string): Binding | undefined {
     const owner = fieldOwner(cls, name);
-    return owner === undefined ? undefined : resolvedFields.get(`${owner}:${name}`);
+    return owner === undefined ? undefined : state.resolvedFields.get(`${owner}:${name}`);
 }
 
 /** Class `cls`'s getter `name`, which says what it returns (see `typeName`). */
 function getterOf(cls: number, name: string): Binding | undefined {
-    const getters = methodBindings.filter((m) => m.binding.name === name && m.binding.typeName !== undefined);
+    const getters = state.methodBindings.filter((m) => m.binding.name === name && m.binding.typeName !== undefined);
     return methodOfClass(cls, getters.map((m) => m.binding));
 }
 
@@ -524,7 +580,7 @@ function importsOurs(binding: Binding): boolean {
 /** What a type name names: a class of this file, an imported one (decided once
  *  the import links), or — for an interface, an alias, nothing — no class. */
 function refOfTypeName(name: string): ReceiverRef | undefined {
-    const found = fileScope ? lookup(name, [fileScope]) : undefined;
+    const found = state.fileScope ? lookup(name, [state.fileScope]) : undefined;
     if (found?.kind === "class") return { cls: found.start };
     if (found && importsOurs(found)) return { foreign: { kind: "typeImport", imp: found, path: [] } };
     return undefined;
@@ -533,7 +589,7 @@ function refOfTypeName(name: string): ReceiverRef | undefined {
 /** A parameter typed by the function type it was declared as: that type's
  *  parameter at its position — in this file, or once the import links. */
 function refOfContextType({ alias, index }: { alias: string; index: number }): ReceiverRef | undefined {
-    const found = fileScope ? lookup(alias, [fileScope]) : undefined;
+    const found = state.fileScope ? lookup(alias, [state.fileScope]) : undefined;
     if (found?.kind === "type") {
         const name = found.fnParamTypes?.[index];
         return name ? refOfTypeName(name) : undefined;
@@ -611,8 +667,8 @@ function fieldOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null
  */
 function resolveFields(results: Results): Map<number, Feed[]> {
     const answers = new Map<number, Feed[]>();
-    const fields = new Map(declaredFields);
-    resolvedFields = fields;
+    const fields = new Map(state.declaredFields);
+    state.resolvedFields = fields;
     const fieldFor = (cls: number, name: string, at?: TSESTree.Node): Binding | undefined => {
         const owner = fieldOwner(cls, name);
         if (owner === undefined) return undefined;
@@ -629,12 +685,12 @@ function resolveFields(results: Results): Map<number, Feed[]> {
     };
 
     // In source order, so an undeclared field's node is its first write.
-    for (const write of [...fieldWrites].sort((a, b) => a.property.range[0] - b.property.range[0])) {
+    for (const write of [...state.fieldWrites].sort((a, b) => a.property.range[0] - b.property.range[0])) {
         const field = fieldFor(write.cls, write.name, write.property)!;
         answers.set(write.id, [feedOf(field, false)]);
         trace("resolve", `this.${write.name} = … -> field at offset ${field.start}`);
     }
-    for (const read of fieldReads) {
+    for (const read of state.fieldReads) {
         const field = fieldFor(read.cls, read.use.name);
         if (field) {
             attachUse(field, read.use, read.inReturnStatement, read.fn);
@@ -643,13 +699,13 @@ function resolveFields(results: Results): Map<number, Feed[]> {
         // `this.m` read but not called — a method handed on, as `ref: this.m`
         // or `const cb = this.m`: a use of the method, the way reading a plain
         // function's name is (gap 25).
-        const named = methodBindings.filter((m) => m.binding.name === read.use.name).map((m) => m.binding);
+        const named = state.methodBindings.filter((m) => m.binding.name === read.use.name).map((m) => m.binding);
         const method = methodOfClass(read.cls, named);
         if (method) attachUse(method, read.use, read.inReturnStatement, read.fn);
     }
     // `o.x` on a typed receiver reads the field — or, read without a call, the
     // method, as `this.m` does.
-    for (const read of memberReads) {
+    for (const read of state.memberReads) {
         const cls = classOfExpr(read.object, read.chain, read.thisClass);
         if (cls === undefined) {
             const receiver = foreignOf(read.object, read.chain, read.thisClass);
@@ -665,7 +721,7 @@ function resolveFields(results: Results): Map<number, Feed[]> {
             attachUse(field, read.use, read.inReturnStatement, read.fn);
             continue;
         }
-        const named = methodBindings.filter((m) => m.binding.name === read.name).map((m) => m.binding);
+        const named = state.methodBindings.filter((m) => m.binding.name === read.name).map((m) => m.binding);
         const method = methodOfClass(cls, named);
         if (method) attachUse(method, read.use, read.inReturnStatement, read.fn);
     }
@@ -674,13 +730,13 @@ function resolveFields(results: Results): Map<number, Feed[]> {
     // targets it had before.
     // The assignment's value also keeps going where the expression around it
     // goes (gap 5's rule), field or not.
-    for (const write of memberWrites) {
+    for (const write of state.memberWrites) {
         const field = (write.left.computed ? undefined : fieldOfExpr(write.left, write.chain, write.thisClass))
             ?? fieldOfExpr(write.left.object, write.chain, write.thisClass);
         const receiver = field ? undefined : foreignOf(write.left.object, write.chain, write.thisClass);
         if (receiver) {
             // Answered in analyse.ts; the placeholder stays until then.
-            pendingForeignWrites.push({
+            state.pendingForeignWrites.push({
                 receiver, id: write.id, fallback: write.fallback, fallbackInferred: write.fallbackInferred,
                 ...(!write.left.computed && { member: fieldNameOf(write.left.property) }),
             });
@@ -690,7 +746,7 @@ function resolveFields(results: Results): Map<number, Feed[]> {
         answers.set(write.id, field ? [feedOf(field, false), ...around] : around);
     }
     // Writes through a field feed it only when it exists; see FieldThroughWrite.
-    for (const write of fieldThroughWrites) {
+    for (const write of state.fieldThroughWrites) {
         const field = fieldFor(write.cls, write.name);
         const around = write.fallback.map((t) => feedOf(t, write.fallbackInferred));
         answers.set(write.id, !field ? around : write.keepFallback ? [feedOf(field, false), ...around] : [feedOf(field, false)]);
@@ -704,11 +760,6 @@ function resolveSite(site: CallSite): MethodAnswer {
         : { callee: lookup(site.name, site.chain), external: false };
     return site.resolved;
 }
-
-/** Counter behind every negative placeholder start in the current file, gap 16
- *  and gap 19 alike. Shared, because both live in the same `use.feeds` and a
- *  collision would rewrite one call's argument onto the other's parameter. */
-let placeholderCount = 0;
 
 type Feed = NonNullable<Use["feeds"]>[number];
 
@@ -820,35 +871,16 @@ function feedOf(target: { name: string; file: string; line: number; start: numbe
 }
 
 /**
- * The identifier currently being walked as a call's callee, and that call's
- * start offset. The Identifier branch stamps the offset onto the use, which is
- * how an edge out of a function knows which call's result it carries.
- */
-let currentCallee: { identifier: TSESTree.Node; call: number } | null = null;
-
-/**
  * One thing the walker did, reported to whoever is watching. `kind` groups
  * them (declare / resolve / defer / feed / scope), `detail` is the human
  * sentence, `depth` is how deeply nested it was so a printer can indent.
  */
 export type TraceEvent = { kind: string; detail: string; depth: number };
 
-/**
- * Tracing hook — null in every normal run, so the whole mechanism costs one
- * null check per event and nothing else. `trace.ts` sets it to watch a walk
- * happen step by step.
- *
- * These events live in here rather than in trace.ts because they describe
- * moments *inside* the walk — which scope was open, what the feed target was
- * — and none of that is visible from outside once `collectVariables` returns.
- */
-let onTrace: ((event: TraceEvent) => void) | null = null;
-let traceDepth = 0;
-
 /** Start (or, with null, stop) watching the walk. See trace.ts. */
 export function setTraceHook(hook: ((event: TraceEvent) => void) | null): void {
-    onTrace = hook;
-    traceDepth = 0;
+    state.onTrace = hook;
+    state.traceDepth = 0;
 }
 
 /**
@@ -857,10 +889,10 @@ export function setTraceHook(hook: ((event: TraceEvent) => void) | null): void {
  * before reporting so the closing line sits at the same indent as its opener.
  */
 function trace(kind: string, detail: string, depthChange: 0 | 1 | -1 = 0): void {
-    if (!onTrace) return;
-    if (depthChange === -1) traceDepth--;
-    onTrace({ kind, detail, depth: traceDepth });
-    if (depthChange === 1) traceDepth++;
+    if (!state.onTrace) return;
+    if (depthChange === -1) state.traceDepth--;
+    state.onTrace({ kind, detail, depth: state.traceDepth });
+    if (depthChange === 1) state.traceDepth++;
 }
 
 
@@ -926,7 +958,7 @@ function makeBinding(
         line: idNode.loc?.start.line ?? -1,
         start: idNode.range?.[0] ?? -1,
         varType,
-        file: currentFile,
+        file: state.currentFile,
         kind,
         role,
         uses: [],
@@ -969,9 +1001,9 @@ function flowHere(start: FlowShape = "same"): Landing {
     let shape = start;
     let candidate: string | undefined;   // key of the property just crossed
     let into: string | undefined;        // key under the outermost object crossed
-    const leaf = ancestors[ancestors.length - 1];
-    const leafParent = ancestors[ancestors.length - 2];
-    const leafGrand = ancestors[ancestors.length - 3];
+    const leaf = state.ancestors[state.ancestors.length - 1];
+    const leafParent = state.ancestors[state.ancestors.length - 2];
+    const leafGrand = state.ancestors[state.ancestors.length - 3];
     const from = leafParent?.type === "MemberExpression" && leafParent.object === leaf && !leafParent.computed &&
         !(leafGrand?.type === "CallExpression" && leafGrand.callee === leafParent)
         ? fieldNameOf(leafParent.property)
@@ -985,9 +1017,9 @@ function flowHere(start: FlowShape = "same"): Landing {
         return out;
     };
 
-    for (let i = ancestors.length - 1; i > 0; i--) {
-        const child = ancestors[i]!;
-        const parent = ancestors[i - 1]!;
+    for (let i = state.ancestors.length - 1; i > 0; i--) {
+        const child = state.ancestors[i]!;
+        const parent = state.ancestors[i - 1]!;
         switch (parent.type) {
             // Where flow lands: stop.
             case "CallExpression":
@@ -1038,7 +1070,7 @@ function flowHere(start: FlowShape = "same"): Landing {
             case "MemberExpression": {
                 if (parent.object !== child) return landing(parent, strongerShape(shape, "computed"));
                 // `x.m()` is the method's result; `x.p` is a part of x.
-                const grand = ancestors[i - 2];
+                const grand = state.ancestors[i - 2];
                 const called = grand?.type === "CallExpression" && grand.callee === parent;
                 shape = strongerShape(shape, called ? "computed" : "part");
                 into = undefined;
@@ -1047,8 +1079,8 @@ function flowHere(start: FlowShape = "same"): Landing {
             // Inside an object or array. Gap 26 splits an object-literal
             // argument by property, so there the property's value lands itself.
             case "Property": {
-                const object = ancestors[i - 2];
-                const call = ancestors[i - 3];
+                const object = state.ancestors[i - 2];
+                const call = state.ancestors[i - 3];
                 const isArgPiece = object?.type === "ObjectExpression" && !parent.computed && parent.value === child &&
                     (call?.type === "CallExpression" || call?.type === "NewExpression") &&
                     (call.arguments as TSESTree.Node[]).includes(object);
@@ -1077,7 +1109,7 @@ function flowHere(start: FlowShape = "same"): Landing {
                 return landing(parent, strongerShape(shape, "computed"));
         }
     }
-    return landing(ancestors[0]!, shape);
+    return landing(state.ancestors[0]!, shape);
 }
 
 /** Back-compat for callers that only want the shape. */
@@ -1122,16 +1154,13 @@ export function landed<T extends Feed>(fed: T, how: { shape?: FlowShape; into?: 
     return out;
 }
 
-/** Keys of the `const { a, b: c } = …` being walked, by each name's start. */
-let declaratorKeys = new Map<number, string>();
-
 /** A feed for `target` from the read being walked, with its shape. */
 function stampedFeed(target: Binding, start?: FlowShape): Feed {
-    const fed = feedOf(target, currentFeedsInferred);
+    const fed = feedOf(target, state.currentFeedsInferred);
     const land = flowHere(start);
     // `const { a } = o`: each name takes one property of the initialiser.
-    const destructured = land.shape === "same" && ancestors[ancestors.length - 2]?.type === "VariableDeclaration"
-        ? declaratorKeys.get(target.start)
+    const destructured = land.shape === "same" && state.ancestors[state.ancestors.length - 2]?.type === "VariableDeclaration"
+        ? state.declaratorKeys.get(target.start)
         : undefined;
     if (destructured !== undefined) {
         fed.shape = "part";
@@ -1177,9 +1206,9 @@ function conditionsHere(): Guard[] {
     const add = (test: TSESTree.Node, not?: boolean) => {
         guards.push(not ? { range: [test.range[0], test.range[1]], not: true } : { range: [test.range[0], test.range[1]] });
     };
-    for (let i = ancestors.length - 1; i > 0 && guards.length < MAX_GUARDS; i--) {
-        const child = ancestors[i]!;
-        const parent = ancestors[i - 1]!;
+    for (let i = state.ancestors.length - 1; i > 0 && guards.length < MAX_GUARDS; i--) {
+        const child = state.ancestors[i]!;
+        const parent = state.ancestors[i - 1]!;
         if (isFunctionNode(parent)) break;
         switch (parent.type) {
             case "IfStatement":
@@ -1213,10 +1242,10 @@ function makeUse(idNode: any): Use {
         name: idNode.name || String(idNode.value),
         line: idNode.loc?.start.line ?? -1,
         start: idNode.range?.[0] ?? -1,
-        file: currentFile,
+        file: state.currentFile,
     };
     // Only a use that carries a value somewhere can be asked "when?".
-    if (currentFeedTargets.length > 0 || inReturnStatement) {
+    if (state.currentFeedTargets.length > 0 || state.inReturnStatement) {
         const when = conditionsHere();
         if (when.length > 0) use.when = when;
     }
@@ -1228,41 +1257,41 @@ export function collectVariables(
     file: string,
     resolveSpecifier: SpecifierResolver = relativeSpecifierResolver,
 ): Results {
-    currentFile = file;
-    currentResolveSpecifier = resolveSpecifier;
+    state.currentFile = file;
+    state.currentResolveSpecifier = resolveSpecifier;
     // reset so that the pending uses from one file does not
     // leak into another file.
-    pendingUses = [];
-    pendingCalls = [];
-    pendingCallees = [];
-    pendingTargets = [];
-    placeholderCount = 0;
-    currentCallee = null;
-    classStack = [];
-    thisClass = null;
-    savedThisClasses = [];
-    nextFunctionIsMethod = false;
-    methodBindings = [];
-    classSupers = new Map();
-    classBindings = new Map();
-    constructorParams = new Map();
-    declaredFields = new Map();
-    fieldNames = new Map();
-    fieldWrites = [];
-    fieldReads = [];
-    fieldThroughWrites = [];
-    ancestors = [];
-    memberReads = [];
-    memberWrites = [];
-    pendingForeignWrites = [];
-    functionTypeOf = new WeakMap();
-    resolvedFields = new Map();
-    chainCache = null;
+    state.pendingUses = [];
+    state.pendingCalls = [];
+    state.pendingCallees = [];
+    state.pendingTargets = [];
+    state.placeholderCount = 0;
+    state.currentCallee = null;
+    state.classStack = [];
+    state.thisClass = null;
+    state.savedThisClasses = [];
+    state.nextFunctionIsMethod = false;
+    state.methodBindings = [];
+    state.classSupers = new Map();
+    state.classBindings = new Map();
+    state.constructorParams = new Map();
+    state.declaredFields = new Map();
+    state.fieldNames = new Map();
+    state.fieldWrites = [];
+    state.fieldReads = [];
+    state.fieldThroughWrites = [];
+    state.ancestors = [];
+    state.memberReads = [];
+    state.memberWrites = [];
+    state.pendingForeignWrites = [];
+    state.functionTypeOf = new WeakMap();
+    state.resolvedFields = new Map();
+    state.chainCache = null;
     // Same reasoning for the walk state. A balanced walk leaves both at their
     // initial value anyway; resetting means a file that threw mid-walk can't
     // hand its leftover feed target to the next one.
-    currentFeedTargets = [];
-    currentFeedsInferred = false;
+    state.currentFeedTargets = [];
+    state.currentFeedsInferred = false;
     const results: Results = { 
         declarations: [], 
         lookups: { resolved: 0, unresolved: 0, external: 0 }, 
@@ -1278,7 +1307,7 @@ export function collectVariables(
     // the same name can be found without ambiguity. Created fresh per call so
     // repeated invocations don't leak declarations/uses from earlier walks.
     const stack: Scope[] = [{ name: "global", declarations: [], savedFeedTargets: [], savedFunction: null }];
-    fileScope = stack[0]!;
+    state.fileScope = stack[0]!;
     walkVariables(node, results, stack);
     for (const declaration of stack[0]!.declarations) {
         if (!results.topLevel.has(declaration.name)) results.topLevel.set(declaration.name, declaration);
@@ -1287,7 +1316,7 @@ export function collectVariables(
     // Re-lookup: Every declaration is walked with pendingUses so it's 
     // time for pending uses to resolve.
 
-    for (const note of pendingUses) {
+    for (const note of state.pendingUses) {
         const found = lookup(note.use.name, note.chain);
         // Nothing binds this name even now that every scope is complete. Two
         // very different reasons for that, and keeping them apart is the whole
@@ -1334,15 +1363,15 @@ export function collectVariables(
  */
 function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>): void {
     if (
-        pendingCalls.length === 0 && pendingCallees.length === 0 && pendingTargets.length === 0 &&
-        fieldAnswers.size === 0 && pendingForeignWrites.length === 0 && results.deferredMemberReads.length === 0
+        state.pendingCalls.length === 0 && state.pendingCallees.length === 0 && state.pendingTargets.length === 0 &&
+        fieldAnswers.size === 0 && state.pendingForeignWrites.length === 0 && results.deferredMemberReads.length === 0
     ) return;
 
     // Field writes (gap 20) are answered already; their placeholders are
     // rewritten by the same pass as everything else.
     const answers = new Map<number, Feed[]>(fieldAnswers);
     const deferred: { entry: Results["deferredCallFeeds"][number]; fallback: Binding[] }[] = [];
-    for (const call of pendingCalls) {
+    for (const call of state.pendingCalls) {
         const { callee, importReceiver, foreignReceiver } = resolveSite(call.site);
         const name = call.site.name;
         if (foreignReceiver) {
@@ -1389,7 +1418,7 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
 
     // `x = …` writes to whatever `x` names once every scope is complete. If it
     // names nothing, the value goes where the enclosing expression's does.
-    for (const target of pendingTargets) {
+    for (const target of state.pendingTargets) {
         const found = lookup(target.name, target.chain);
         answers.set(target.id, found
             ? [feedOf(found, false)]
@@ -1399,7 +1428,7 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
     // The method name in `o.m(x)` is a use of whichever method the call
     // resolved to — and of nothing at all when it didn't. Attached before the
     // rewrite below, since its feeds can hold placeholders of their own.
-    for (const pending of pendingCallees) {
+    for (const pending of state.pendingCallees) {
         const { callee, external, unresolved, importReceiver, foreignReceiver } = resolveSite(pending.site);
         if (callee) {
             attachUse(callee, pending.use, pending.inReturnStatement, pending.fn);
@@ -1425,7 +1454,7 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
     }
 
     const expand = (fed: Feed): Feed[] => {
-        const answer = fed.file === currentFile ? answers.get(fed.start) : undefined;
+        const answer = fed.file === state.currentFile ? answers.get(fed.start) : undefined;
         if (!answer) return [fed];          // a real target, or gap 16's to resolve
         // The answer says where the value lands; the placeholder knew what it was.
         const expanded = answer.flatMap(expand).map((e) => carryLanding(withShape(e, fed.shape), fed));
@@ -1435,9 +1464,9 @@ function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>
     for (const { entry, fallback } of deferred) {
         entry.fallback = fallback.map((target) => throughUnknownCall(feedOf(target, true))).flatMap(expand);
     }
-    for (const write of pendingForeignWrites) {
+    for (const write of state.pendingForeignWrites) {
         results.deferredMemberWrites.push({
-            receiver: write.receiver, file: currentFile, id: write.id,
+            receiver: write.receiver, file: state.currentFile, id: write.id,
             around: write.fallback.map((target) => feedOf(target, write.fallbackInferred)).flatMap(expand),
             ...(write.member !== undefined && { member: write.member }),
         });
@@ -1480,26 +1509,23 @@ function opensScope(declaration: TSESTree.Node | null | undefined): boolean {
 /** A scope that only holds declarations: flow targets and the current function
  *  pass straight through it. */
 function pushScope(name: string, stack: Scope[]): void {
-    stack.push({ name, declarations: [], savedFeedTargets: currentFeedTargets, savedFunction: currentFunction });
+    stack.push({ name, declarations: [], savedFeedTargets: state.currentFeedTargets, savedFunction: state.currentFunction });
 }
 
 function popScope(results: Results, stack: Scope[]): void {
     results.declarations.push(...stack.pop()!.declarations);
 }
 
-/** The nodes being walked, outermost first — what shapeHere reads. */
-let ancestors: TSESTree.Node[] = [];
-
 function walkVariables(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     if (node === null || node === undefined || typeof node !== "object" || Array.isArray(node)) {
         walkNode(node, results, stack);
         return;
     }
-    ancestors.push(node);
+    state.ancestors.push(node);
     try {
         walkNode(node, results, stack);
     } finally {
-        ancestors.pop();
+        state.ancestors.pop();
     }
 }
 
@@ -1527,13 +1553,13 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // create a use of the node
         const use = makeUse(node);
         // populate feeds from currentFeedTargets
-        if (currentFeedTargets.length > 0) {
+        if (state.currentFeedTargets.length > 0) {
             // Inferred is set only when true, so a proven feed stays exactly the
             // shape it has always been and graph.json doesn't grow a false on
             // every use.
-            use.feeds = currentFeedTargets.map(t => stampedFeed(t));
+            use.feeds = state.currentFeedTargets.map(t => stampedFeed(t));
         }
-        if (currentCallee?.identifier === node) use.call = currentCallee.call;
+        if (state.currentCallee?.identifier === node) use.call = state.currentCallee.call;
         // 
         // Looks up the declaration of this identifier name in the scope stack,
         // returning the nearest matching declared variable/function/param, or undefined if not found
@@ -1543,14 +1569,14 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // scope can still shadow the outer one this would find now, so every
         // use waits until the walk is over and every scope is complete.
         trace("defer", `${node.name} at offset ${node.range[0]}${feedNote}`);
-        pendingUses.push({ use, chain: chainOf(stack), inReturnStatement, fn: currentFunction });
+        state.pendingUses.push({ use, chain: chainOf(stack), inReturnStatement: state.inReturnStatement, fn: state.currentFunction });
     }
 
     // import { parse } from "acorn" — each specifier binds a local name
     if (node.type === "ImportDeclaration") {
         for (const spec of node.specifiers) {
             const binding = makeBinding(spec.local, "declaration", "import");
-            binding.source = currentResolveSpecifier(node.source.value, binding.file);
+            binding.source = state.currentResolveSpecifier(node.source.value, binding.file);
 
             // What the *source* module calls this thing, which is only the same
             // as the local name when nothing was renamed. `import { a as b }`
@@ -1588,7 +1614,7 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     // second because `beta` was recorded by its own `const`. Those must keep
     // falling through to the bottom of this function.
     if (node.type === "ExportNamedDeclaration" && node.source) {
-        const source = currentResolveSpecifier(node.source.value, currentFile);
+        const source = state.currentResolveSpecifier(node.source.value, state.currentFile);
         for (const spec of node.specifiers) {
             const local = (spec.local as TSESTree.Identifier | undefined)?.name;
             const exported = (spec.exported as TSESTree.Identifier | undefined)?.name;
@@ -1639,13 +1665,13 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         if (typeName) instance.typeName = typeName;
         stack[0]!.declarations.push(instance);
         results.exports.set("default", "default");
-        const previous = currentFeedTargets;
-        const previousInferred = currentFeedsInferred;
-        currentFeedTargets = [instance];
-        currentFeedsInferred = false;
+        const previous = state.currentFeedTargets;
+        const previousInferred = state.currentFeedsInferred;
+        state.currentFeedTargets = [instance];
+        state.currentFeedsInferred = false;
         walkVariables(node.declaration, results, stack);
-        currentFeedTargets = previous;
-        currentFeedsInferred = previousInferred;
+        state.currentFeedTargets = previous;
+        state.currentFeedsInferred = previousInferred;
         return;
     }
 
@@ -1659,7 +1685,7 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
 
     // export * from "./other" — and export * as ns from "./other"
     if (node.type === "ExportAllDeclaration") {
-        const source = currentResolveSpecifier(node.source.value, currentFile);
+        const source = state.currentResolveSpecifier(node.source.value, state.currentFile);
         const entry: ReExport = { source, star: true };
         // `export * as ns from` republishes the module as a single namespace
         // instead of spilling its names into this one, so it is not a wildcard
@@ -1706,34 +1732,34 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             // `const h: H = (c) => …` — the function is an H.
             if (decl.init && (decl.init.type === "ArrowFunctionExpression" || decl.init.type === "FunctionExpression")) {
                 const declared = decl.id.type === "Identifier" ? typeNameOf(decl.id.typeAnnotation) : undefined;
-                if (declared) functionTypeOf.set(decl.init, declared);
+                if (declared) state.functionTypeOf.set(decl.init, declared);
             }
             // `const { a, b: c } = o` — which property each name takes.
-            const previousKeys = declaratorKeys;
-            declaratorKeys = new Map();
+            const previousKeys = state.declaratorKeys;
+            state.declaratorKeys = new Map();
             if (decl.id.type === "ObjectPattern") {
                 const slot = slotOf(decl.id, targets);
                 for (const [key, names] of Object.entries(slot.keys ?? {})) {
-                    for (const name of names) declaratorKeys.set(name.start, key);
+                    for (const name of names) state.declaratorKeys.set(name.start, key);
                 }
             }
             const newed = newedClassOf(decl.init);
             if (newed && targets.length === 1 && !targets[0]!.typeName) targets[0]!.typeName = newed;
 
-            const previous = currentFeedTargets;   // save
-            const previousInferred = currentFeedsInferred;
-            currentFeedTargets = targets;          // set
-            currentFeedsInferred = false;          // a declarator names its target outright
+            const previous = state.currentFeedTargets;   // save
+            const previousInferred = state.currentFeedsInferred;
+            state.currentFeedTargets = targets;          // set
+            state.currentFeedsInferred = false;          // a declarator names its target outright
             if (targets.length) trace("feed", `anything used from here flows into ${targets.map(t => t.name).join(" + ")}`, 1);
 
             if (decl.init) {                       // only if there's an init to walk
                 walkVariables(decl.init, results, stack); // walk — uses inside get stamped
             }
 
-            declaratorKeys = previousKeys;
+            state.declaratorKeys = previousKeys;
             if (targets.length) trace("feed", `done — ${targets.map(t => t.name).join(" + ")} no longer the target`, -1);
-            currentFeedTargets = previous;         // restore
-            currentFeedsInferred = previousInferred;
+            state.currentFeedTargets = previous;         // restore
+            state.currentFeedsInferred = previousInferred;
         }
         return;   // declarators are walked above; don't let the generic loop repeat them
     }
@@ -1778,13 +1804,13 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             for (const decl of node.left.declarations) collectPatternNames(decl.id, loopVars, "variable", node.left.kind);
         }
         if (loopVars.length > 0) {
-            const previous = currentFeedTargets;
-            const previousInferred = currentFeedsInferred;
-            currentFeedTargets = loopVars;
-            currentFeedsInferred = false;
+            const previous = state.currentFeedTargets;
+            const previousInferred = state.currentFeedsInferred;
+            state.currentFeedTargets = loopVars;
+            state.currentFeedsInferred = false;
             walkVariables(node.right, results, stack);
-            currentFeedTargets = previous;
-            currentFeedsInferred = previousInferred;
+            state.currentFeedTargets = previous;
+            state.currentFeedsInferred = previousInferred;
             pushScope("for", stack);
             stack[stack.length - 1]!.declarations.push(...loopVars);
         } else {
@@ -1832,8 +1858,8 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     }
 
     if (node.type === "ReturnStatement") {
-        const previous = inReturnStatement;
-        inReturnStatement = true;
+        const previous = state.inReturnStatement;
+        state.inReturnStatement = true;
         // node.argument contains the expression (x + y, {a, b}, c, etc.)
         // that is returned
 
@@ -1844,12 +1870,12 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // `(): H => { return (c) => … }` — what's returned is an H.
         if (node.argument && (node.argument.type === "ArrowFunctionExpression" || node.argument.type === "FunctionExpression")) {
             const fnScope = [...stack].reverse().find((scope) => scope.fnReturnType !== undefined);
-            if (fnScope?.fnReturnType) functionTypeOf.set(node.argument, fnScope.fnReturnType);
+            if (fnScope?.fnReturnType) state.functionTypeOf.set(node.argument, fnScope.fnReturnType);
         }
         if (node.argument)
             walkVariables(node.argument, results, stack);
 
-        inReturnStatement = previous;
+        state.inReturnStatement = previous;
         return;
     }
 
@@ -1881,8 +1907,8 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             // target is available and treat it as the function binding to which
             // to attach params later. Only a lone target can name a function —
             // `const { a, b } = () => {}` has two, and neither is the function.
-            if (currentFeedTargets.length === 1 && currentFeedTargets[0]!.kind === "function") {
-                funcBinding = currentFeedTargets[0];
+            if (state.currentFeedTargets.length === 1 && state.currentFeedTargets[0]!.kind === "function") {
+                funcBinding = state.currentFeedTargets[0];
             }
         }
     
@@ -1907,7 +1933,7 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // constructor(private x) — gap 20. The parameter is an ordinary one,
         // and also declares field `x` and feeds it. The field's node is the
         // whole parameter property, so it can't share the parameter's id.
-        const cls = nextFunctionIsMethod ? classStack[classStack.length - 1] : undefined;
+        const cls = state.nextFunctionIsMethod ? state.classStack[state.classStack.length - 1] : undefined;
         for (const param of node.params) {
             if (param.type !== "TSParameterProperty" || cls === undefined) continue;
             const id = param.parameter.type === "AssignmentPattern" ? param.parameter.left : param.parameter;
@@ -1920,7 +1946,7 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         }
         // Declared as a function type: each plain parameter without an
         // annotation of its own takes that type's parameter at its position.
-        const declaredAs = functionTypeOf.get(node);
+        const declaredAs = state.functionTypeOf.get(node);
         if (declaredAs) {
             slots.forEach((slot, index) => {
                 const only = slot.names.length === 1 ? slot.names[0] : undefined;
@@ -1930,7 +1956,7 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // `(): H => async (c) => …` — an arrow's expression body is what it returns.
         const returnsType = typeNameOf(node.returnType);
         if (returnsType && (node.body?.type === "ArrowFunctionExpression" || node.body?.type === "FunctionExpression")) {
-            functionTypeOf.set(node.body, returnsType);
+            state.functionTypeOf.set(node.body, returnsType);
         }
         // if there is a funcBinding, set it to the filled paramDeclarations list.
         if (funcBinding) {
@@ -1944,27 +1970,27 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             // After the parameters, so `function f(f) {}` still reads the parameter.
             // A copy, so the name doesn't become one of the function's `params`.
             declarations: ownName ? [...paramDeclarations, ownName] : paramDeclarations,
-            savedFeedTargets: currentFeedTargets,
-            savedFeedsInferred: currentFeedsInferred,
-            savedFunction: currentFunction,
-            savedThisClass: thisClass,
+            savedFeedTargets: state.currentFeedTargets,
+            savedFeedsInferred: state.currentFeedsInferred,
+            savedFunction: state.currentFunction,
+            savedThisClass: state.thisClass,
             fnReturnType: typeNameOf(node.returnType) ?? null,
         });
         // `this`: an arrow keeps the one around it; a method's is its class;
         // any other function gets a `this` of its own, which is no class we know.
         if (node.type !== "ArrowFunctionExpression") {
-            thisClass = nextFunctionIsMethod ? (classStack[classStack.length - 1] ?? null) : null;
+            state.thisClass = state.nextFunctionIsMethod ? (state.classStack[state.classStack.length - 1] ?? null) : null;
         }
-        nextFunctionIsMethod = false;
+        state.nextFunctionIsMethod = false;
         // Clear the list of currentFeedTargets because we are now inside a new function scope,
         // so there are no flow-carrying targets to link variable uses to at this level.
-        currentFeedTargets = [];
-        currentFeedsInferred = false;
+        state.currentFeedTargets = [];
+        state.currentFeedsInferred = false;
         // Set the currentFunction to the current function's binding (funcBinding),
         // or to null if there is no function binding. This keeps track of which function
         // scope we are currently in, which is important for identifying return statements
         // and properly attributing variable uses that escape through return.
-        currentFunction = funcBinding ?? null;
+        state.currentFunction = funcBinding ?? null;
     }
 
     // Arguments need to feed the parameters, i.e., 
@@ -2015,8 +2041,8 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
                 ? `#${node.callee.property.name}`
                 : node.callee.property.name;
         } else if (node.callee.type === "Super") {
-            const cls = classStack[classStack.length - 1];
-            const parent = cls === undefined ? undefined : classSupers.get(cls);
+            const cls = state.classStack[state.classStack.length - 1];
+            const parent = cls === undefined ? undefined : state.classSupers.get(cls);
             if (parent) {
                 calleeName = parent.name;
                 superChain = parent.chain;
@@ -2025,10 +2051,10 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             // `new ns.C(x)`, `new (f())(x)`: no constructor to find. The
             // arguments still pass through to the new object, but that is
             // assumed, so inferred — gap 18's rule. It used to be proven.
-            const previousInferred = currentFeedsInferred;
-            if (currentFeedTargets.length > 0) currentFeedsInferred = true;
+            const previousInferred = state.currentFeedsInferred;
+            if (state.currentFeedTargets.length > 0) state.currentFeedsInferred = true;
             for (const arg of node.arguments) walkVariables(arg, results, stack);
-            currentFeedsInferred = previousInferred;
+            state.currentFeedsInferred = previousInferred;
             walkVariables(node.callee, results, stack);
             return;
         }
@@ -2050,19 +2076,19 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
                 name: calleeName,
                 chain: superChain ?? chainOf(stack),
                 receiver: node.callee.type === "MemberExpression" ? receiverOf(node.callee.object) : undefined,
-                thisClass,
+                thisClass: state.thisClass,
             };
 
             let save;
             let saveInferred;
             for (let argIndex = 0; argIndex < node.arguments.length; argIndex++) {
-                save = currentFeedTargets;
-                saveInferred = currentFeedsInferred;
+                save = state.currentFeedTargets;
+                saveInferred = state.currentFeedsInferred;
                 // Gaps 16 and 19 both started here as special cases: an imported
                 // callee, and one declared later. With every callee resolved
                 // after the walk, they are the general case.
                 const target = placeholder(calleeName, node.range[0]);
-                pendingCalls.push({
+                state.pendingCalls.push({
                     site, argIndex, id: target.start, fallback: save,
                     ...(storedInto !== undefined && { storeTarget: throughWriteTarget(storedInto, save, true, false) }),
                 });
@@ -2077,12 +2103,12 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
                 // an over-approximation: `n = arr.push(y)` returns a length, not
                 // `y`. So the stamp is marked inferred and stays separable
                 // downstream, rather than being blended into proven flow.
-                currentFeedTargets = [target];
+                state.currentFeedTargets = [target];
                 // A resolved parameter is proven flow, even when the enclosing
                 // context was itself inferred: in `unknown(known(x))` the inner
                 // `x -> param` is real regardless of the outer call. The fallback
                 // carries its own inferred mark, set when it is resolved.
-                currentFeedsInferred = false;
+                state.currentFeedsInferred = false;
                 const arg = node.arguments[argIndex];
                 if (arg?.type === "ObjectExpression") {
                     // Gap 26: `f({ title: t, text: x })` — each property is its own
@@ -2094,21 +2120,21 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
                                 : prop.key.type === "Literal" ? String(prop.key.value) : undefined)
                             : undefined;
                         if (key === undefined) {
-                            currentFeedTargets = [target];
+                            state.currentFeedTargets = [target];
                             walkVariables(prop, results, stack);
                             continue;
                         }
                         const piece = placeholder(calleeName, node.range[0]);
-                        pendingCalls.push({ site, argIndex, id: piece.start, fallback: save, key });
-                        currentFeedTargets = [piece];
-                        currentFeedsInferred = false;
+                        state.pendingCalls.push({ site, argIndex, id: piece.start, fallback: save, key });
+                        state.currentFeedTargets = [piece];
+                        state.currentFeedsInferred = false;
                         walkVariables((prop as TSESTree.Property).value, results, stack);
                     }
                 } else if (arg) {
                     walkVariables(arg, results, stack);   // guard: fewer args than params
                 }
-                currentFeedTargets = save;
-                currentFeedsInferred = saveInferred;
+                state.currentFeedTargets = save;
+                state.currentFeedsInferred = saveInferred;
             }
 
             // This block ensures that all sub-expressions of the function call's callee are visited.
@@ -2123,17 +2149,17 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
                 // `file`. So it is built here and resolved with the call.
                 const property = node.callee.property as TSESTree.Identifier;
                 const use = makeUse(property);
-                if (currentFeedTargets.length > 0) {
-                    use.feeds = currentFeedTargets.map(t => stampedFeed(t, "result"));
+                if (state.currentFeedTargets.length > 0) {
+                    use.feeds = state.currentFeedTargets.map(t => stampedFeed(t, "result"));
                 }
                 use.call = node.range[0];
-                pendingCallees.push({ site, use, inReturnStatement, fn: currentFunction });
+                state.pendingCallees.push({ site, use, inReturnStatement: state.inReturnStatement, fn: state.currentFunction });
             } else {
                 // For non-member calls, walk the callee (could be identifier or another expression)
-                currentCallee = { identifier: node.callee, call: node.range[0] };
+                state.currentCallee = { identifier: node.callee, call: node.range[0] };
                 walkVariables(node.callee, results, stack);
             }
-            currentCallee = null;
+            state.currentCallee = null;
             return;
         }
     }
@@ -2144,9 +2170,9 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         stack.push({
             name: "block",
             declarations: [],
-            savedFeedTargets: currentFeedTargets,
-            savedFeedsInferred: currentFeedsInferred,
-            savedFunction: currentFunction,
+            savedFeedTargets: state.currentFeedTargets,
+            savedFeedsInferred: state.currentFeedsInferred,
+            savedFunction: state.currentFunction,
         })
     }
 
@@ -2172,7 +2198,7 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     // property isn't an instance field: only its value is walked.
     if (node.type === "PropertyDefinition" || node.type === "TSAbstractPropertyDefinition") {
         if (node.computed) walkVariables(node.key, results, stack);
-        const cls = classStack[classStack.length - 1];
+        const cls = state.classStack[state.classStack.length - 1];
         const name = node.computed ? undefined : fieldNameOf(node.key);
 
         // class R { run = (p) => p } — gap 25. A field holding a function is
@@ -2191,17 +2217,17 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             methodBinding.name = name;           // `#run` keeps its `#`, as a field's does
             methodBinding.methodOf = cls;
             results.declarations.push(methodBinding);
-            methodBindings.push({ binding: methodBinding, scope: stack[stack.length - 1]! });
-            if (value.type === "FunctionExpression") nextFunctionIsMethod = true;
+            state.methodBindings.push({ binding: methodBinding, scope: stack[stack.length - 1]! });
+            if (value.type === "FunctionExpression") state.nextFunctionIsMethod = true;
             const declared = typeNameOf(node.typeAnnotation);
-            if (declared) functionTypeOf.set(value, declared);
-            const previous = currentFeedTargets;
-            const previousInferred = currentFeedsInferred;
-            currentFeedTargets = [methodBinding];
-            currentFeedsInferred = false;
+            if (declared) state.functionTypeOf.set(value, declared);
+            const previous = state.currentFeedTargets;
+            const previousInferred = state.currentFeedsInferred;
+            state.currentFeedTargets = [methodBinding];
+            state.currentFeedsInferred = false;
             walkVariables(value, results, stack);
-            currentFeedTargets = previous;
-            currentFeedsInferred = previousInferred;
+            state.currentFeedTargets = previous;
+            state.currentFeedsInferred = previousInferred;
             return;
         }
 
@@ -2212,20 +2238,20 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         const field = declareField(cls, name, node.key, results);
         const typeName = typeNameOf(node.typeAnnotation) ?? newedClassOf(node.value);
         if (typeName) field.typeName = typeName;
-        const previous = currentFeedTargets;
-        const previousInferred = currentFeedsInferred;
-        currentFeedTargets = [field];
-        currentFeedsInferred = false;
+        const previous = state.currentFeedTargets;
+        const previousInferred = state.currentFeedsInferred;
+        state.currentFeedTargets = [field];
+        state.currentFeedsInferred = false;
         if (node.value) walkVariables(node.value, results, stack);
-        currentFeedTargets = previous;
-        currentFeedsInferred = previousInferred;
+        state.currentFeedTargets = previous;
+        state.currentFeedsInferred = previousInferred;
         return;
     }
 
     // class Ranker {} — the class name
     if (node.type === "ClassDeclaration" && node.id) {
         const binding = makeBinding(node.id, "declaration", "class");
-        classBindings.set(node.id.range[0], binding);
+        state.classBindings.set(node.id.range[0], binding);
         stack[stack.length - 1]!.declarations.push(binding);
     }
 
@@ -2255,7 +2281,7 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // declaration and record a use there.
         if (node.computed) {
             walkVariables(node.key, results, stack);
-            nextFunctionIsMethod = true;
+            state.nextFunctionIsMethod = true;
             walkVariables(node.value, results, stack);
             return;
         }
@@ -2264,26 +2290,26 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // `#m() {}` is named `#m`: a different member from a public `m` (gap 25).
         if (node.key.type === "PrivateIdentifier") methodBinding.name = `#${node.key.name}`;
         // Which class it belongs to — this is what gap 1's resolution reads.
-        methodBinding.methodOf = classStack[classStack.length - 1];
+        methodBinding.methodOf = state.classStack[state.classStack.length - 1];
         // Straight into the results, not into a scope: see `methodBindings`.
         results.declarations.push(methodBinding);
-        methodBindings.push({ binding: methodBinding, scope: stack[stack.length - 1]! });
-        nextFunctionIsMethod = true;
+        state.methodBindings.push({ binding: methodBinding, scope: stack[stack.length - 1]! });
+        state.nextFunctionIsMethod = true;
 
-        const previous = currentFeedTargets; // save the old value
-        const previousInferred = currentFeedsInferred;
-        currentFeedTargets = [methodBinding]; // set
-        currentFeedsInferred = false;         // the method names its own target
+        const previous = state.currentFeedTargets; // save the old value
+        const previousInferred = state.currentFeedsInferred;
+        state.currentFeedTargets = [methodBinding]; // set
+        state.currentFeedsInferred = false;         // the method names its own target
         walkVariables(node.value, results, stack); // walk
-        currentFeedTargets = previous; // restore
-        currentFeedsInferred = previousInferred;
+        state.currentFeedTargets = previous; // restore
+        state.currentFeedsInferred = previousInferred;
         // `get req(): HonoRequest` — reading `x.req` gives a HonoRequest (gap 20).
         if (node.kind === "get") {
             const typeName = typeNameOf(node.value.returnType);
             if (typeName) methodBinding.typeName = typeName;
         }
         if (node.kind === "constructor" && methodBinding.methodOf !== undefined) {
-            constructorParams.set(methodBinding.methodOf, { params: methodBinding.params ?? [], slots: methodBinding.slots ?? [] });
+            state.constructorParams.set(methodBinding.methodOf, { params: methodBinding.params ?? [], slots: methodBinding.slots ?? [] });
         }
         return; // node.key is the declaration itself, nothing to resolve there.
     }
@@ -2312,8 +2338,8 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     */
     if (node.type === "AssignmentExpression") {
         walkVariables(node.left, results, stack);
-        const previous : Binding[] = currentFeedTargets;
-        const previousInferred = currentFeedsInferred;
+        const previous : Binding[] = state.currentFeedTargets;
+        const previousInferred = state.currentFeedsInferred;
 
         if (node.left.type === "Identifier") {
             // Resolved after the walk, like every other name (gap 8). If it
@@ -2321,15 +2347,15 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             // `previous` with whatever qualification those targets already had.
             const target = placeholder(node.left.name);
             target.kind = "variable";
-            pendingTargets.push({
+            state.pendingTargets.push({
                 name: node.left.name, chain: chainOf(stack), id: target.start,
                 fallback: previous, fallbackInferred: previousInferred,
             });
-            currentFeedTargets = [target];
-            currentFeedsInferred = false;
+            state.currentFeedTargets = [target];
+            state.currentFeedsInferred = false;
         } else if (
             node.left.type === "MemberExpression" && node.left.object.type === "ThisExpression" &&
-            !node.left.computed && thisClass !== null
+            !node.left.computed && state.thisClass !== null
         ) {
             // Gap 20: `this.x = y` writes the field, proven. Which class's
             // field waits for the walk to finish; see `resolveFields`.
@@ -2337,51 +2363,51 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
             if (name !== undefined) {
                 const target = placeholder(name);
                 target.kind = "field";
-                fieldWrites.push({ cls: thisClass, name, property: node.left.property, id: target.start });
-                noteFieldName(thisClass, name);
-                currentFeedTargets = [target];
-                currentFeedsInferred = false;
+                state.fieldWrites.push({ cls: state.thisClass, name, property: node.left.property, id: target.start });
+                noteFieldName(state.thisClass, name);
+                state.currentFeedTargets = [target];
+                state.currentFeedsInferred = false;
             }
         } else if (node.left.type === "MemberExpression") {
             // `this.x[k] = v`, `this.x.p = v`, `(this.x ??= {})[k] = v`: a write
             // through the field changes what it holds.
             const name = thisFieldOf(node.left.object);
             if (name !== undefined) {
-                currentFeedTargets = [throughWriteTarget(name, previous, previousInferred, true)];
-                currentFeedsInferred = false;
+                state.currentFeedTargets = [throughWriteTarget(name, previous, previousInferred, true)];
+                state.currentFeedsInferred = false;
             } else {
                 // `o.x = v` with `o` some other receiver: which field, if any,
                 // waits for `o`'s class (resolveFields).
                 const target = placeholder(fieldNameOf(node.left.property) ?? "member");
                 target.kind = "field";
-                memberWrites.push({
-                    left: node.left, chain: chainOf(stack), thisClass, id: target.start,
+                state.memberWrites.push({
+                    left: node.left, chain: chainOf(stack), thisClass: state.thisClass, id: target.start,
                     fallback: previous, fallbackInferred: previousInferred,
                 });
-                currentFeedTargets = [target];
-                currentFeedsInferred = false;
+                state.currentFeedTargets = [target];
+                state.currentFeedsInferred = false;
             }
         }
         walkVariables(node.right, results, stack);
         // Restore currentFeedTargets to its previous value after handling AssignmentExpression
-        currentFeedTargets = previous;
-        currentFeedsInferred = previousInferred;
+        state.currentFeedTargets = previous;
+        state.currentFeedsInferred = previousInferred;
         return;
     }
 
     if (node.type === "MemberExpression") {
         // Gap 20: `this.x` reads the field, and carries it wherever the
         // expression around it goes — the same stamp an identifier gets.
-        const name = node.object.type === "ThisExpression" && !node.computed && thisClass !== null
+        const name = node.object.type === "ThisExpression" && !node.computed && state.thisClass !== null
             ? fieldNameOf(node.property)
             : undefined;
         if (name !== undefined) {
             const use = makeUse(node.property);
             use.name = name;
-            if (currentFeedTargets.length > 0) {
-                use.feeds = currentFeedTargets.map(t => stampedFeed(t));
+            if (state.currentFeedTargets.length > 0) {
+                use.feeds = state.currentFeedTargets.map(t => stampedFeed(t));
             }
-            fieldReads.push({ cls: thisClass!, use, inReturnStatement, fn: currentFunction });
+            state.fieldReads.push({ cls: state.thisClass!, use, inReturnStatement: state.inReturnStatement, fn: state.currentFunction });
             return;
         }
         // `o.x` with any other receiver: `o`'s field, once its class is known.
@@ -2390,12 +2416,12 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         if (memberName !== undefined) {
             const use = makeUse(node.property);
             use.name = memberName;
-            if (currentFeedTargets.length > 0) {
-                use.feeds = currentFeedTargets.map(t => stampedFeed(t));
+            if (state.currentFeedTargets.length > 0) {
+                use.feeds = state.currentFeedTargets.map(t => stampedFeed(t));
             }
-            memberReads.push({
-                object: node.object, name: memberName, use, chain: chainOf(stack), thisClass,
-                inReturnStatement, fn: currentFunction,
+            state.memberReads.push({
+                object: node.object, name: memberName, use, chain: chainOf(stack), thisClass: state.thisClass,
+                inReturnStatement: state.inReturnStatement, fn: state.currentFunction,
             });
         }
         walkVariables(node.object, results, stack);
@@ -2474,18 +2500,18 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     const isClass = node.type === "ClassDeclaration" || node.type === "ClassExpression";
     if (isClass) {
         const id = node.id ? node.id.range[0] : node.range[0];
-        classStack.push(id);
+        state.classStack.push(id);
         if (node.superClass?.type === "Identifier") {
-            classSupers.set(id, { name: node.superClass.name, chain: chainOf(stack) });
-            const binding = classBindings.get(id);
+            state.classSupers.set(id, { name: node.superClass.name, chain: chainOf(stack) });
+            const binding = state.classBindings.get(id);
             if (binding) binding.superName = node.superClass.name;
         }
-        savedThisClasses.push(thisClass);
-        thisClass = id;
+        state.savedThisClasses.push(state.thisClass);
+        state.thisClass = id;
         // `const C = class { constructor(p) {} }` — `new C(x)` finds `C`, the
         // variable, so that is where the constructor's parameters go.
-        if (node.type === "ClassExpression" && currentFeedTargets.length === 1 && currentFeedTargets[0]!.kind === "variable") {
-            classBindings.set(id, currentFeedTargets[0]!);
+        if (node.type === "ClassExpression" && state.currentFeedTargets.length === 1 && state.currentFeedTargets[0]!.kind === "variable") {
+            state.classBindings.set(id, state.currentFeedTargets[0]!);
         }
     }
 
@@ -2494,8 +2520,8 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     }
 
     if (isClass) {
-        classStack.pop();
-        thisClass = savedThisClasses.pop() ?? null;
+        state.classStack.pop();
+        state.thisClass = state.savedThisClasses.pop() ?? null;
     }
 
         // AFTER the Object.values loop (pop):
@@ -2506,10 +2532,10 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         // get the top list
         const closing = stack[stack.length - 1]!;
         // Restore feed targets and function context when leaving a function scope
-        currentFeedTargets = closing.savedFeedTargets ?? [];
-        currentFeedsInferred = closing.savedFeedsInferred ?? false;
-        currentFunction = closing.savedFunction ?? null;
-        thisClass = closing.savedThisClass ?? null;
+        state.currentFeedTargets = closing.savedFeedTargets ?? [];
+        state.currentFeedsInferred = closing.savedFeedsInferred ?? false;
+        state.currentFunction = closing.savedFunction ?? null;
+        state.thisClass = closing.savedThisClass ?? null;
 
         // save the top list in results
         results.declarations.push(...closing.declarations);
@@ -2520,9 +2546,9 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     if (node.type === "BlockStatement") {
         trace("scope", "leave block — its declarations move into the results list", -1);
         const closing = stack[stack.length - 1]!;
-        currentFeedTargets = closing.savedFeedTargets;
-        currentFeedsInferred = closing.savedFeedsInferred ?? false;
-        currentFunction = closing.savedFunction;
+        state.currentFeedTargets = closing.savedFeedTargets;
+        state.currentFeedsInferred = closing.savedFeedsInferred ?? false;
+        state.currentFunction = closing.savedFunction;
         results.declarations.push(...closing.declarations);
         stack.pop();
     }
