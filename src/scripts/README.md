@@ -5,20 +5,20 @@ TypeScript/JavaScript source into an AST, walk it once to find every
 declaration and every reference to it, link references across files, and
 trace which declarations feed data into which other declarations. The
 result is a dependency graph written to `graph.json` and queried with
-`vena-trace` ([`query.ts`](./query.ts)).
+`vena-trace` ([`query/`](./query/)).
 
 If you're new to this codebase, read the files in this order:
 
 | Order | File | What it is |
 | --- | --- | --- |
 | 1 | [`types.ts`](./types.ts) | The data model (`Binding`, `Use`, `Scope`, `Results`). Read this first — everything else is built on it. |
-| 2 | [`engine.ts`](./engine.ts) | The AST walker. One file in, one `Results` out. This is where the actual analysis happens. |
-| 3 | [`analyse.ts`](./analyse.ts) | The project-wide pipeline: walk every file, link imports across files, flatten to nodes, turn `feeds` into edges. A directory path in, a `Graph` out — no I/O beyond reading source. |
+| 2 | [`engine/`](./engine/) | The AST walker. One file in, one `Results` out. This is where the actual analysis happens. `collect.ts` (entry point), `walk.ts` (the walk: one check per node type, in order), `nodes/` (one handler per node type: declarations, modules, control, functions, classes, expressions, typescript), `state.ts` (what it remembers per file), `scope.ts`, `uses.ts`, `params.ts`, `classes.ts`, `shapes.ts`, `conditions.ts`, `calls.ts`, `trace-hook.ts`. |
+| 3 | [`analyse/`](./analyse/) | The project-wide pipeline: walk every file, link imports across files, flatten to nodes, turn `feeds` into edges. A directory path in, a `Graph` out — no I/O beyond reading source. `index.ts` (`analyse()` itself), `files.ts` (which files count), `config.ts` (tsconfig path aliases), `imports.ts` (linking imports, following re-exports). |
 | 4 | [`flow.ts`](./flow.ts) | The `vena` CLI — analyses the working directory with `analyse()` and writes `graph.json`. |
-| 5 | [`query.ts`](./query.ts) | The `vena-trace` CLI — reads `graph.json` and traces a value forward or backward. |
-| — | [`tree.ts`](./tree.ts) | Dev utility: dumps the raw parser AST for a fixture file. Useful when adding a new node-type case to `engine.ts`. |
-| — | [`trace.ts`](./trace.ts) | Dev utility: prints what `engine.ts` *did* while walking a snippet — every name declared, every name resolved, every scope opened and closed. Reach for it when the engine's behaviour stops matching your mental model. |
-| — | [`debug.ts`](./debug.ts) | Dev utility: runs `analyse()` against `src/tests` and dumps the graph as JSON, no CLI. For quick inspection while iterating on `engine.ts`. |
+| 5 | [`query/`](./query/) | The `vena-trace` CLI — reads `graph.json` and traces a value forward or backward. `graph.ts` (shapes and index), `address.ts` (targets), `traverse.ts` (the walk), `conditions.ts`, `plain.ts` (agent layout), `pretty.ts` (readable layout), `cli.ts` (flags and `main`). |
+| — | [`tree.ts`](./tree.ts) | Dev utility: dumps the raw parser AST for a fixture file. Useful when adding a new node-type case to `engine/`. |
+| — | [`trace.ts`](./trace.ts) | Dev utility: prints what `engine/` *did* while walking a snippet — every name declared, every name resolved, every scope opened and closed. Reach for it when the engine's behaviour stops matching your mental model. |
+| — | [`debug.ts`](./debug.ts) | Dev utility: runs `analyse()` against `src/tests` and dumps the graph as JSON, no CLI. For quick inspection while iterating on `engine/`. |
 
 ## Mental model
 
@@ -35,7 +35,7 @@ If you're new to this codebase, read the files in this order:
                               ▼
                      Results { declarations: Binding[] }
                               │
-            (analyse.ts, across every file in the project)
+            (analyse/, across every file in the project)
                               │
         ┌─────────────────────┼─────────────────────────┐
         ▼                     ▼                          ▼
@@ -58,7 +58,7 @@ array: every place in the code that *references* that declaration. A
 start}` of another declaration that the value flows into — e.g. in
 `const a = foo()`, the use of `foo` feeds `a`.
 
-### The two things `engine.ts` is doing at once
+### The two things `engine/` is doing at once
 
 1. **Scope-correct name resolution.** A stack of `Scope`s (global →
    function → block, pushed/popped as the walk enters/exits them) means
@@ -72,7 +72,7 @@ start}` of another declaration that the value flows into — e.g. in
    discipline is what keeps nested initializers (`const a = () => { const
    b = x }`) from misattributing `x`'s flow to `a` instead of `b`.
 
-See the doc comment at the top of [`engine.ts`](./engine.ts) for the full
+See the doc comments in [`engine/`](./engine/) for the full
 per-node-type walkthrough, and [`NOTES.md`](../mds/NOTES.md) for
 current status and known limitations (intraprocedural-only flow,
 destructuring-target heuristics, JS-only cross-file linking gap, etc).
@@ -99,14 +99,14 @@ bun run src/scripts/debug.ts
 ## Extending the engine
 
 Adding support for a new syntax form generally means adding one more
-`if (node.type === "...")` branch to `walkVariables` in `engine.ts`. Two
+`if (node.type === "...")` handler in `engine/nodes/` and a check for it in `walkNode` (`engine/walk.ts`). Two
 things to get right:
 
 - **Declare vs. resolve.** If the branch introduces a new binding, push it
   onto `stack[stack.length - 1]!.declarations` (or, for the few node types
   that bypass the scope stack today — `CatchClause`, `ClassDeclaration`,
   `MethodDefinition`, the `TS*Declaration`s — straight onto
-  `results.declarations`; see the note in `engine.ts` about that
+  `results.declarations`; see the note in `engine/` about that
   asymmetry).
 - **Early return vs. fall-through.** If your branch manually recurses into
   some of the node's children (like `VariableDeclarator` and

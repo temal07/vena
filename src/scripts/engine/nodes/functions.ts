@@ -1,0 +1,313 @@
+/**
+ * Functions: opening and closing a function's scope, and calls (`f(x)`,
+ * `new C(x)`, `o.m(x)`), which match arguments to parameters.
+ */
+import { TSESTree } from "@typescript-eslint/typescript-estree";
+import type { Binding, ParamSlot, Results, Scope } from "../../types";
+import { declareField, receiverOf, STORING_METHODS, thisFieldOf, throughWriteTarget, typeNameOf } from "../classes";
+import { slotOf } from "../params";
+import { chainOf, makeBinding, placeholder } from "../scope";
+import { stampedFeed } from "../shapes";
+import { type CallSite, state } from "../state";
+import { trace } from "../trace-hook";
+import { feedOf, makeUse } from "../uses";
+import { collectPatternNames, walkVariables } from "../walk";
+
+// Functions: declaration, expression, arrow.
+// The function's own name plus every param (params can be defaults,
+// rest, or destructuring patterns).
+export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.FunctionExpression | TSESTree.ArrowFunctionExpression, results: Results, stack: Scope[]): void {
+    // store the binding in a variable to later attach it to the param field 
+    // of the Binding type.
+    let funcBinding;
+
+    // if the function has an ID (meaning it isn't an anonymous function)
+    // write the function in the current stack (not a separate one) — unless
+    // it is a function *expression*, whose name is visible only inside its
+    // own body. In the enclosing scope `function process() {}` would capture
+    // every use of the global `process` there, before it as well as after.
+    let ownName: Binding | undefined;
+    if (node.id) {
+        trace("declare", `${node.id.name} (function) at offset ${node.id.range[0]}`);
+        funcBinding = makeBinding(node.id, "declaration", "function", "N/A");
+        if (node.type === "FunctionExpression") ownName = funcBinding;
+        else stack[stack.length - 1]!.declarations.push(funcBinding);
+    } else {
+        // If there is no node.id (anonymous function), check whether a feed
+        // target is available and treat it as the function binding to which
+        // to attach params later. Only a lone target can name a function —
+        // `const { a, b } = () => {}` has two, and neither is the function.
+        if (state.currentFeedTargets.length === 1 && state.currentFeedTargets[0]!.kind === "function") {
+            funcBinding = state.currentFeedTargets[0];
+        }
+    }
+
+    // Build a parameter list with type Binding, THIS is the list that
+    // needs to be separate from the stack list. 
+    // Fill in the param list 
+    const paramDeclarations: Binding[] = [];
+    const slots: ParamSlot[] = [];
+    for (const param of node.params) {
+        const before = paramDeclarations.length;
+        collectPatternNames(param, paramDeclarations, "param", "N/A");
+        slots.push(slotOf(param, paramDeclarations.slice(before)));
+    }
+    // `...rest` takes every argument from its position on (gap 25).
+    const restNode = node.params[node.params.length - 1];
+    if (restNode?.type === "RestElement" && restNode.argument.type === "Identifier") {
+        const restStart = restNode.argument.range[0];
+        const restParam = paramDeclarations.find((p) => p.start === restStart);
+        if (restParam) restParam.rest = true;
+    }
+    
+    // constructor(private x) — gap 20. The parameter is an ordinary one,
+    // and also declares field `x` and feeds it. The field's node is the
+    // whole parameter property, so it can't share the parameter's id.
+    const cls = state.nextFunctionIsMethod ? state.classStack[state.classStack.length - 1] : undefined;
+    for (const param of node.params) {
+        if (param.type !== "TSParameterProperty" || cls === undefined) continue;
+        const id = param.parameter.type === "AssignmentPattern" ? param.parameter.left : param.parameter;
+        if (id.type !== "Identifier") continue;
+        const field = declareField(cls, id.name, param, results);
+        const typeName = typeNameOf(id.typeAnnotation);
+        if (typeName) field.typeName = typeName;
+        const declared = paramDeclarations.find((p) => p.start === id.range[0]);
+        declared?.uses.push({ ...makeUse(id), feeds: [feedOf(field, false)] });
+    }
+    // Declared as a function type: each plain parameter without an
+    // annotation of its own takes that type's parameter at its position.
+    const declaredAs = state.functionTypeOf.get(node);
+    if (declaredAs) {
+        slots.forEach((slot, index) => {
+            const only = slot.names.length === 1 ? slot.names[0] : undefined;
+            if (only && !only.typeName && !slot.keys && !slot.rest) only.contextType = { alias: declaredAs, index };
+        });
+    }
+    // `(): H => async (c) => …` — an arrow's expression body is what it returns.
+    const returnsType = typeNameOf(node.returnType);
+    if (returnsType && (node.body?.type === "ArrowFunctionExpression" || node.body?.type === "FunctionExpression")) {
+        state.functionTypeOf.set(node.body, returnsType);
+    }
+    // if there is a funcBinding, set it to the filled paramDeclarations list.
+    if (funcBinding) {
+        funcBinding.params = paramDeclarations;
+        funcBinding.slots = slots;
+    }
+    trace("scope", `enter function ${node.id?.name ?? "(anonymous)"} — its parameters start this scope`, 1);
+    // push the function now that params are filled in paramDeclarations
+    stack.push({
+        name: node.id?.name ?? "anonymous_func",
+        // After the parameters, so `function f(f) {}` still reads the parameter.
+        // A copy, so the name doesn't become one of the function's `params`.
+        declarations: ownName ? [...paramDeclarations, ownName] : paramDeclarations,
+        savedFeedTargets: state.currentFeedTargets,
+        savedFeedsInferred: state.currentFeedsInferred,
+        savedFunction: state.currentFunction,
+        savedThisClass: state.thisClass,
+        fnReturnType: typeNameOf(node.returnType) ?? null,
+    });
+    // `this`: an arrow keeps the one around it; a method's is its class;
+    // any other function gets a `this` of its own, which is no class we know.
+    if (node.type !== "ArrowFunctionExpression") {
+        state.thisClass = state.nextFunctionIsMethod ? (state.classStack[state.classStack.length - 1] ?? null) : null;
+    }
+    state.nextFunctionIsMethod = false;
+    // Clear the list of currentFeedTargets because we are now inside a new function scope,
+    // so there are no flow-carrying targets to link variable uses to at this level.
+    state.currentFeedTargets = [];
+    state.currentFeedsInferred = false;
+    // Set the currentFunction to the current function's binding (funcBinding),
+    // or to null if there is no function binding. This keeps track of which function
+    // scope we are currently in, which is important for identifying return statements
+    // and properly attributing variable uses that escape through return.
+    state.currentFunction = funcBinding ?? null;
+}
+
+// Arguments need to feed the parameters, i.e., 
+// args and params must match 
+
+// End result we're trying to achieve: 
+
+/*
+    "params": [
+        {
+          "name": "p",
+          "line": 1,
+          "start": 13,
+          "varType": "N/A",
+          "file": "/Users/temiralimov/Desktop/flowdata/src/tests/example.ts",
+          "kind": "param",
+          "role": "declaration",
+          "uses": [
+            {
+              "name": "p",
+              "line": 1,
+              "start": 34,
+              "file": "/Users/temiralimov/Desktop/flowdata/src/tests/example.ts"
+   NEW PROP ----> "feeds": {
+                "name": ARG name
+                ... rest of arg's properties
+              }       
+            }
+          ]
+        }
+      ]
+*/
+/** Returns true when the walk should not go on into this node's children. */
+export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression, results: Results, stack: Scope[]): boolean {
+    let calleeName: string | undefined;
+    // `super(x)` calls the superclass's constructor: the same as calling the
+    // superclass by name, looked up where the `extends` was written.
+    let superChain: Scope[] | undefined;
+    if (node.callee.type === "Identifier") {
+        // Plain call ==> the name is at node.callee.name. `new C(x)` too:
+        // C's binding carries its constructor's parameters.
+        calleeName = node.callee.name;
+    } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && !node.callee.computed) {
+        // Method (dotted) call ==> the name is at node.callee.property.name.
+        // `this.#m()` keeps its `#`: a private `#m` and a public `m` are
+        // different members, named the way fieldNameOf names fields (gap 25).
+        calleeName = node.callee.property.type === "PrivateIdentifier"
+            ? `#${node.callee.property.name}`
+            : node.callee.property.name;
+    } else if (node.callee.type === "Super") {
+        const cls = state.classStack[state.classStack.length - 1];
+        const parent = cls === undefined ? undefined : state.classSupers.get(cls);
+        if (parent) {
+            calleeName = parent.name;
+            superChain = parent.chain;
+        }
+    } else if (node.type === "NewExpression") {
+        // `new ns.C(x)`, `new (f())(x)`: no constructor to find. The
+        // arguments still pass through to the new object, but that is
+        // assumed, so inferred — gap 18's rule. It used to be proven.
+        const previousInferred = state.currentFeedsInferred;
+        if (state.currentFeedTargets.length > 0) state.currentFeedsInferred = true;
+        for (const arg of node.arguments) walkVariables(arg, results, stack);
+        state.currentFeedsInferred = previousInferred;
+        walkVariables(node.callee, results, stack);
+        return true;
+    }
+
+    // `this.items.push(x)`, `this.cache.set(k, v)`: when the call resolves
+    // to no method of ours, the arguments go into the field's value. A
+    // field whose class has its own `add` calls that instead — so this is
+    // the call's fallback, decided in resolvePendingCalls, not a shortcut.
+    const storedInto = node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+        calleeName !== undefined && STORING_METHODS.has(calleeName)
+        ? thisFieldOf(node.callee.object)
+        : undefined;
+
+    if (calleeName !== undefined) {
+        // Resolved after the walk (resolvePendingCalls), never here: see
+        // CallSite. Every argument gets a placeholder target in the meantime.
+        const site: CallSite = {
+            start: node.range[0],
+            name: calleeName,
+            chain: superChain ?? chainOf(stack),
+            receiver: node.callee.type === "MemberExpression" ? receiverOf(node.callee.object) : undefined,
+            thisClass: state.thisClass,
+        };
+
+        let save;
+        let saveInferred;
+        for (let argIndex = 0; argIndex < node.arguments.length; argIndex++) {
+            save = state.currentFeedTargets;
+            saveInferred = state.currentFeedsInferred;
+            // Gaps 16 and 19 both started here as special cases: an imported
+            // callee, and one declared later. With every callee resolved
+            // after the walk, they are the general case.
+            const target = placeholder(calleeName, node.range[0]);
+            state.pendingCalls.push({
+                site, argIndex, id: target.start, fallback: save,
+                ...(storedInto !== undefined && { storeTarget: throughWriteTarget(storedInto, save, true, false) }),
+            });
+
+            // Gap 18: with no parameter to feed, fall through to the enclosing
+            // target instead of dropping the argument. `x = y.replace(z)` used
+            // to record `y -> x` (the receiver is walked below, with `save`
+            // already restored) and nothing for `z` — the same call treating
+            // its two halves differently for no reason but where the loop ends.
+            //
+            // Passing through treats an unknown call as transparent, which is
+            // an over-approximation: `n = arr.push(y)` returns a length, not
+            // `y`. So the stamp is marked inferred and stays separable
+            // downstream, rather than being blended into proven flow.
+            state.currentFeedTargets = [target];
+            // A resolved parameter is proven flow, even when the enclosing
+            // context was itself inferred: in `unknown(known(x))` the inner
+            // `x -> param` is real regardless of the outer call. The fallback
+            // carries its own inferred mark, set when it is resolved.
+            state.currentFeedsInferred = false;
+            const arg = node.arguments[argIndex];
+            if (arg?.type === "ObjectExpression") {
+                // Gap 26: `f({ title: t, text: x })` — each property is its own
+                // argument piece, so a destructured `{ title, text }` gets `t`
+                // and `x` apart. A spread or computed key stays whole.
+                for (const prop of arg.properties) {
+                    const key = prop.type === "Property" && !prop.computed
+                        ? (prop.key.type === "Identifier" ? prop.key.name
+                            : prop.key.type === "Literal" ? String(prop.key.value) : undefined)
+                        : undefined;
+                    if (key === undefined) {
+                        state.currentFeedTargets = [target];
+                        walkVariables(prop, results, stack);
+                        continue;
+                    }
+                    const piece = placeholder(calleeName, node.range[0]);
+                    state.pendingCalls.push({ site, argIndex, id: piece.start, fallback: save, key });
+                    state.currentFeedTargets = [piece];
+                    state.currentFeedsInferred = false;
+                    walkVariables((prop as TSESTree.Property).value, results, stack);
+                }
+            } else if (arg) {
+                walkVariables(arg, results, stack);   // guard: fewer args than params
+            }
+            state.currentFeedTargets = save;
+            state.currentFeedsInferred = saveInferred;
+        }
+
+        // This block ensures that all sub-expressions of the function call's callee are visited.
+        // For member expressions (e.g., obj.method()), both the object ('obj') and the property ('method') could reference identifiers or expressions that should be walked.
+        // For other callee types (e.g., identifier, function expression), just walk the callee itself.
+        if (node.callee.type === "MemberExpression") {
+            // Walk the object part of the member expression (e.g., 'obj' in 'obj.method')
+            walkVariables(node.callee.object, results, stack);
+            // The method name is a use too, but of whatever *method* the call
+            // resolves to — not of anything in scope that shares the name,
+            // which is how `Bun.file()` used to record a use of a local
+            // `file`. So it is built here and resolved with the call.
+            const property = node.callee.property as TSESTree.Identifier;
+            const use = makeUse(property);
+            if (state.currentFeedTargets.length > 0) {
+                use.feeds = state.currentFeedTargets.map(t => stampedFeed(t, "result"));
+            }
+            use.call = node.range[0];
+            state.pendingCallees.push({ site, use, inReturnStatement: state.inReturnStatement, fn: state.currentFunction });
+        } else {
+            // For non-member calls, walk the callee (could be identifier or another expression)
+            state.currentCallee = { identifier: node.callee, call: node.range[0] };
+            walkVariables(node.callee, results, stack);
+        }
+        state.currentCallee = null;
+        return true;
+    }
+    return false;
+}
+
+    // AFTER the Object.values loop (pop):
+export function leaveFunction(node: TSESTree.Node, results: Results, stack: Scope[]): void {
+    trace("scope", "leave function — its declarations move into the results list", -1);
+    // get the top list
+    const closing = stack[stack.length - 1]!;
+    // Restore feed targets and function context when leaving a function scope
+    state.currentFeedTargets = closing.savedFeedTargets ?? [];
+    state.currentFeedsInferred = closing.savedFeedsInferred ?? false;
+    state.currentFunction = closing.savedFunction ?? null;
+    state.thisClass = closing.savedThisClass ?? null;
+
+    // save the top list in results
+    results.declarations.push(...closing.declarations);
+    // pop it from the stack (stops being findable)
+    stack.pop();
+}

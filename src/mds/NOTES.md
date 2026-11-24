@@ -40,7 +40,7 @@ States are judged against *arbitrary* input, not against this repo — the Hono 
 
 ## What works
 
-Most of these are guarded by `bun test` (220 tests across `src/tests/engine.test.ts` and `src/tests/query.test.ts`); the rest were checked by reading `collectVariables` output.
+Most of these are guarded by `bun test` (the tests under `src/tests/engine/` and `src/tests/query/`, split by topic in November 2026; older entries below name the single files they lived in then); the rest were checked by reading `collectVariables` output.
 
 **Scope and shadowing.** `const x = 1; function f() { const x = 2; const y = x }` — the inner `x` feeds `y`; the outer `x` is untouched.
 
@@ -72,7 +72,7 @@ Most of these are guarded by `bun test` (220 tests across `src/tests/engine.test
 
 ## Known gaps
 
-Ordered by how much they cost on real code. Each has a snippet that reproduces it. **Numbering is stable** — resolved entries stay in place rather than being renumbered, because `src/tests/engine.test.ts` refers to them by number.
+Ordered by how much they cost on real code. Each has a snippet that reproduces it. **Numbering is stable** — resolved entries stay in place rather than being renumbered, because the tests in `src/tests/engine/` refer to them by number.
 
 ### 1. Method calls don't reach parameters — ✅ RESOLVED (receiver handling November 2026)
 

@@ -1,0 +1,220 @@
+#!/usr/bin/env bun
+/**
+ * vena-trace: the command line. Reads a graph.json written by `vena` and
+ * prints one trace, in the readable layout at a terminal or the plain one
+ * when piped.
+ */
+import {
+    DEFAULT_DEPTH, DEFAULT_MAX, indexGraph,
+    type Direction, type Graph, type GraphNode, type TraceResult,
+} from "./graph";
+import { nearestNamed, resolveLine, resolveTarget, where } from "./address";
+import { traverse } from "./traverse";
+import { formatTrace } from "./plain";
+
+const USAGE =
+    "vena-trace — follow one value through a graph built by `vena`.\n" +
+    "\n" +
+    "Usage: vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]\n" +
+    "                  [--plain | --pretty] [--tests]\n" +
+    "  <target>      what to trace: file:line (`compose.ts:38`), file:name\n" +
+    "                (`compose.ts:res`), file:line:name (`compose.ts:38:res`), or\n" +
+    "                a bare name (`res`). Ambiguous input lists the matches with\n" +
+    "                addresses you can paste back. A line that declares nothing\n" +
+    "                traces the flow through that line.\n" +
+    "  [graph.json]  graph to read (default: ./graph.json, written by `vena`)\n" +
+    "  --back        where did this value come from? (default: where does it go?)\n" +
+    "  --strict      proven edges only — drop flow assumed through unresolved calls\n" +
+    `  --depth N     maximum hops (default ${DEFAULT_DEPTH})\n` +
+    `  --max N       maximum nodes printed (default ${DEFAULT_MAX})\n` +
+    "  --pretty      the readable layout (the default in a terminal)\n" +
+    "  --plain       one hop per line, every label spelled out (the default when\n" +
+    "                piped, which is how agents read it)\n" +
+    "  --tests       show hops into test files (the readable layout folds them)\n" +
+    "\n" +
+    "Output marked `~inferred` passed through a call vena could not resolve, so the\n" +
+    "hop is assumed rather than proven. `--strict` omits those.\n" +
+    "\n" +
+    "A hop says what arrives when it isn't the value itself: [part .p] property p\n" +
+    "of it, [contained .p] it, stored under property p of an object (or in an\n" +
+    "array), [result: f(x)] the result of calling it, [computed: x.trim()]\n" +
+    "something new computed from it — with the expression that computes it. A\n" +
+    "value stored under one property only continues through reads of that\n" +
+    "property, or with the whole object.";
+
+/** Flags carry a value or they don't; one set can't drive both cases. */
+const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s", "--plain", "--pretty", "--tests"]);
+const VALUE_FLAGS = new Set(["--depth", "-d", "--max", "-m"]);
+
+export type ParsedArgs = {
+    positionals: string[];
+    direction: Direction;
+    maxDepth: number;
+    maxNodes: number;
+    strict: boolean;
+    /** Readable layout or the plain one; undefined means decide by terminal. */
+    pretty?: boolean;
+    tests: boolean;
+};
+
+/**
+ * Sort argv into flags and positionals in a single pass. A flag is recognised by
+ * its leading `-`, never by its index, so `--back` works whether or not a graph
+ * path is given and whichever side of the target it lands on. Value-taking flags
+ * consume the following item and skip past it.
+ */
+export function parseArgs(argv: string[]): ParsedArgs {
+    const positionals: string[] = [];
+    let direction: Direction = "forward";
+    let maxDepth = DEFAULT_DEPTH;
+    let maxNodes = DEFAULT_MAX;
+    let strict = false;
+    let pretty: boolean | undefined;
+    let tests = false;
+
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i]!;
+        // push positionals into a separate list to avoid them from flags and numbers
+        if (!arg.startsWith("-")) {
+            positionals.push(arg);
+            continue;
+        }
+
+        if (BOOL_FLAGS.has(arg)) {
+            if (arg === "--back" || arg === "-b") direction = "backward";
+            else if (arg === "--plain") pretty = false;
+            else if (arg === "--pretty") pretty = true;
+            else if (arg === "--tests") tests = true;
+            else strict = true;
+            continue;
+        }
+
+        if (!VALUE_FLAGS.has(arg)) throw new Error(`unknown option ${arg}`);
+
+        // Read the value before advancing, and reject anything that isn't a
+        // positive integer — otherwise `--depth --back` silently eats the next
+        // flag and `--depth` alone silently means NaN.
+        const raw = argv[i + 1];
+        if (raw === undefined) throw new Error(`${arg} needs a number`);
+        if (!/^\d+$/.test(raw) || Number(raw) < 1) throw new Error(`${arg} needs a positive integer, got ${raw}`);
+        if (arg === "--depth" || arg === "-d") maxDepth = Number(raw);
+        else maxNodes = Number(raw);
+        i++;
+    }
+
+    return { positionals, direction, maxDepth, maxNodes, strict, pretty, tests };
+}
+
+async function main(): Promise<void> {
+    // Before parseArgs, so help is a success rather than an "unknown option"
+    // error on stderr with exit 1.
+    if (Bun.argv.includes("--help") || Bun.argv.includes("-h")) {
+        console.log(USAGE);
+        process.exit(0);
+    }
+
+    let args: ParsedArgs;
+    try {
+        args = parseArgs(Bun.argv.slice(2));
+    } catch (error) {
+        console.error(`vena-trace: ${(error as Error).message}\n${USAGE}`);
+        process.exit(1);
+    }
+
+    const target = args.positionals[0];
+    const graphPath = args.positionals[1] ?? "graph.json";
+
+    if (!target) {
+        console.error(USAGE);
+        process.exit(1);
+    }
+
+    const file = Bun.file(graphPath);
+    if (!(await file.exists())) {
+        console.error(`vena-trace: no graph at ${graphPath} — run \`vena\` first`);
+        process.exit(1);
+    }
+
+    const graph: Graph = await file.json();
+
+    if (!Array.isArray(graph.edges)) {
+        console.error(`vena-trace: ${graphPath} has no edges — it predates the current flow.ts output; regenerate it`);
+        process.exit(1);
+    }
+
+    const starts = resolveTarget(graph, target);
+    const index = indexGraph(graph);
+    // A person at a terminal gets the readable layout; anything reading a pipe
+    // (an agent, a script) gets the plain one it was built against.
+    const pretty = args.pretty ?? process.stdout.isTTY === true;
+    const { formatPretty } = pretty ? await import("./pretty") : { formatPretty: undefined };
+    const color = pretty && !process.env.NO_COLOR;
+    const render = (result: TraceResult) => formatPretty
+        ? formatPretty(graph, index, result, { direction: args.direction, tests: args.tests, color })
+        : formatTrace(graph, result);
+    const options = {
+        direction: args.direction,
+        maxDepth: args.maxDepth,
+        maxNodes: args.maxNodes,
+        strict: args.strict,
+    };
+
+    // `file:line:name` with the line a little off: the name decides.
+    if (starts.length === 0) {
+        const nearest = nearestNamed(graph, target);
+        if (nearest) {
+            console.log(`vena-trace: no ${target}; tracing ${where(graph, nearest)}:${nearest.name}, the nearest \`${nearest.name}\` in that file.`);
+            console.log("");
+            starts.push(nearest);
+        }
+    }
+
+    if (starts.length === 0) {
+        // Nothing is declared on that line: trace what the line does instead.
+        const line = resolveLine(graph, target);
+        if (!line) {
+            console.log(`vena-trace: nothing matching ${target} in ${graphPath}`);
+            process.exit(1);
+        }
+        const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+        const backward = args.direction === "backward";
+        let from: GraphNode[];
+        if (line.through.length > 0) {
+            const through = args.strict ? line.through.filter((edge) => !edge.inferred) : line.through;
+            console.log(`vena-trace: nothing is declared on ${target}; it carries ${through.length} flow(s):`);
+            for (const edge of through) {
+                const source = byId.get(edge.source)!;
+                const dest = byId.get(edge.target)!;
+                console.log(`  ${source.name} (${where(graph, source)}) -> ${dest.name} (${where(graph, dest)})${edge.inferred ? " ~inferred" : ""}`);
+            }
+            // Forward from where the line sends values; backward from what it reads.
+            from = [...new Map(through.map((edge) => {
+                const node = byId.get(backward ? edge.source : edge.target)!;
+                return [node.id, node] as const;
+            })).values()];
+        } else {
+            console.log(`vena-trace: nothing is declared on ${target} and nothing flows through it; tracing the values it reads:`);
+            from = line.used;
+        }
+        for (const start of from) {
+            console.log("");
+            for (const text of render(traverse(graph, index, start, options))) console.log(text);
+        }
+        return;
+    }
+
+    if (starts.length > 1) {
+        // Every line here is a valid target, which is the point: the ambiguity
+        // message hands back addresses that can be pasted straight into a rerun.
+        console.log(`vena-trace: ${starts.length} declarations match ${target}; tracing the first.`);
+        console.log(`vena-trace: re-run with one of these to pick another:`);
+        for (const start of starts) console.log(`  ${where(graph, start)}:${start.name} [${start.kind}]`);
+        console.log("");
+    }
+
+    const result = traverse(graph, index, starts[0]!, options);
+
+    for (const line of render(result)) console.log(line);
+}
+
+if (import.meta.main) await main();

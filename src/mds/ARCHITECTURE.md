@@ -35,7 +35,7 @@ In order, per `NOTES.md` → *Next up*:
  working directory
        │  step 0: glob, filter (isProjectSource), read tsconfig paths
        ▼
- parse each file ──► walk it (engine.ts) ──► Results per file
+ parse each file ──► walk it (engine/)   ──► Results per file
        │  step 1                                   │
        ▼                                           ▼
  step 2: link imports across files      step 2b: patch deferred call feeds
@@ -44,16 +44,16 @@ In order, per `NOTES.md` → *Next up*:
  step 3: flatten declarations into nodes ──► step 4: turn feeds into edges
        │
        ▼
- graph.json ──► vena-trace (query.ts)
+ graph.json ──► vena-trace (query/)
 ```
 
-`analyse.ts` runs steps 0–4 and returns the graph plus everything it couldn't do. `flow.ts` (the `vena` CLI) writes the graph to disk and prints those reports. `query.ts` (`vena-trace`) reads the graph back and never re-runs the analysis.
+`analyse/` runs steps 0–4 and returns the graph plus everything it couldn't do. `flow.ts` (the `vena` CLI) writes the graph to disk and prints those reports. `query/` (`vena-trace`) reads the graph back and never re-runs the analysis.
 
 ## Node identity
 
 Every declaration is identified by `file:start`, its absolute path plus its character offset. That pair is unique across the project, so it is both the graph's node id and the way a feed names its target. A **negative** start means "not resolved yet" (see *Imported callees* below). No real declaration can have a negative start.
 
-## The walk (`engine.ts`)
+## The walk (`engine/`)
 
 `collectVariables` walks one file's AST once, recursively, and produces a `Results`. That holds the file's declarations, each with its uses attached, plus the file's export table, its re-exports, lookup counts, and the call sites it had to defer.
 
@@ -119,7 +119,7 @@ The walker records what each file publishes:
 
 Re-export statements are not walked for uses, since their names belong to another file.
 
-## Cross-file linking (`analyse.ts`)
+## Cross-file linking (`analyse/`)
 
 ### Which file an import names
 
@@ -162,7 +162,7 @@ The cross-file linkage rate is `linked / (linked + noFile + noDeclaration)`. `un
 
 `vena` writes the graph as compact JSON. For scale: Hono's 309 files take about 1 s and produce 22 MB, and vscode's 8,144 files take 23 s and produce 1.2 GB. The second figure is why the MCP server needs an index instead of reading the whole file.
 
-## Query layer (`query.ts`)
+## Query layer (`query/`)
 
 `indexGraph` builds five lookups: node by id, outgoing edges, incoming edges, a reverse map of `returns` (from a declaration to the functions that return it), and the function that owns each parameter.
 
