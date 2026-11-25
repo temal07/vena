@@ -62,6 +62,8 @@ export type Hop = {
     /** The line it happens on: the first `return` for a value leaving a
      *  function, else the declaration's line. */
     line: number;
+    /** Every `return` line it leaves by, for a value leaving a function. */
+    returnLines?: number[];
     /** `= base + extension`, `stored in .p`, `one of xs`, unclipped. */
     detail?: string;
     /** Left a function through `return` (its detail is never shortened). */
@@ -307,15 +309,16 @@ export function buildView(graph: Graph, index: GraphIndex, result: TraceResult, 
         : `${places.size} place${places.size === 1 ? "" : "s"} in ${files.size} file${files.size === 1 ? "" : "s"}`;
 
     /** One hop: what it is, where, and in what words. */
-    const describeHop = (t: Tree, parentFile: string): Pick<Hop, "lead" | "name" | "where" | "detail" | "returned" | "line"> => {
+    const describeHop = (t: Tree, parentFile: string): Pick<Hop, "lead" | "name" | "where" | "detail" | "returned" | "line" | "returnLines"> => {
         const { node, via } = t.step;
         const fileTag = node.file === parentFile ? "" : `${rel(node.file)}`;
         const at = (line: number) => `${fileTag}:${line}`;
         if (via?.returned) {
             const lineList = (via.returned.at ?? []).map((a) => `:${a.line}`).join(" ");
             const first = via.returned.at?.[0]?.line ?? node.line;
-            if (!backward) return { lead: "returned by", name: `${node.name}()`, where: `${fileTag}${lineList || `:${node.line}`}`, returned: true, line: first };
-            return { name: node.name, where: at(node.line), detail: `returned at ${lineList}`, returned: true, line: first };
+            const returnLines = (via.returned.at ?? []).map((a) => a.line);
+            if (!backward) return { lead: "returned by", name: `${node.name}()`, where: `${fileTag}${lineList || `:${node.line}`}`, returned: true, line: first, returnLines };
+            return { name: node.name, where: at(node.line), detail: `returned at ${lineList}`, returned: true, line: first, returnLines };
         }
         const edge = via?.edge;
         const o: Occurrence | undefined = edge?.occurrences[0];

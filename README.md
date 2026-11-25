@@ -34,7 +34,7 @@ vena scans for `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, and `.cjs` files, analyzes 
 
 ```bash
 vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]
-                                 [--plain | --pretty] [--tests] [--open | --html FILE]
+                                 [--plain | --pretty] [--tests] [--open | --html FILE] [--values]
 ```
 
 `<target>` can be:
@@ -122,6 +122,44 @@ This opens the trace as a flow diagram, left to right like a workflow:
 
 The page is a single file with nothing to install and no server, and it works offline. `--html FILE` writes it somewhere instead of opening it.
 
+#### Real values: `--values`
+
+```bash
+vena-trace cart.ts:4:total --values          # in the terminal
+vena-trace cart.ts:4:total --values --open   # on the page
+```
+
+`--values` runs your tests and shows what each step actually held:
+
+```
+total  variable · src/cart.ts:4
+  = item.price * item.qty
+  e.g. 10, 3, 100 · 3 times
+
+Where it goes  · 3 places in 1 file
+└─ returned by lineTotal()  :5
+   │  e.g. 10, 3, 100 · 3 times
+   └─ sum  :9  = lineTotal(item)
+      │  e.g. 0, 10, 13, 100 · 5 times
+      ├─ discount  :11  = sum * 0.1
+      │  │  only if coupon === "TEN"
+      │  │  e.g. 0, 10 · 2 times
+      │  └─ returned by cartTotal()  :12
+      │     │  e.g. 13, 90 · 2 times
+      │     └─ owed  :16  = cartTotal(items)
+      │        │  never ran in tests
+```
+
+"Never ran in tests" is worth knowing too: no test reaches that step.
+
+How it works:
+
+- vena puts a small probe at each step of this one trace: after a variable is declared or reassigned, where a parameter arrives, and on each `return`.
+- It runs your tests with those probes in place, and keeps a short preview of the first few different values at each step.
+- The probes are added in memory as the tests load your files. Nothing on disk changes, and nothing is kept afterwards.
+
+Values come from `bun test` for now. If your `package.json` has a `"test"` script that starts with `bun test`, vena uses it (so `"test": "bun test ./src/tests"` runs just those tests); otherwise it runs `bun test`. Variables, parameters, `catch` blocks and returns can be watched. Functions, classes and fields can't yet.
+
 #### Flags
 
 | Flag | Does |
@@ -134,6 +172,7 @@ The page is a single file with nothing to install and no server, and it works of
 | `--tests` | show steps into test files instead of folding them into a count |
 | `--open` | show the trace as a flow diagram in your browser |
 | `--html FILE` | write that page to `FILE` instead of opening it |
+| `--values` | run your tests (`bun test`) and show the real values each step held |
 
 ## Does it help AI agents?
 
@@ -161,6 +200,7 @@ This is a small benchmark, built by the author, so treat it as early evidence. T
 | `src/scripts/engine/` | Walks one parsed file and records every declaration, every use, and which declarations each use feeds. `walk.ts` is the walk itself; `nodes/` has one handler per kind of syntax. |
 | `src/scripts/analyse/` | The project-wide pipeline: find the files, run the engine on each one, link imports across files, and build the graph. |
 | `src/scripts/query/` | `vena-trace`: reading the graph, resolving a target, the traversal, and the layouts: `plain.ts` for agents, and for people `view.ts` (what to show), drawn by `pretty.ts` in the terminal and `html.ts` in the browser. |
+| `src/scripts/values/` | `--values`: which steps to watch, the probes (`instrument.ts`), the test-run preload that records values (`preload.ts`), and short previews of them. |
 | `src/scripts/flow.ts` | The `vena` command. |
 | [`src/tests/`](src/tests) | The test suite, by topic: `engine/` and `query/`, each with shared fixtures in `helpers.ts`. |
 | [`bench/`](bench/README.md) | The agent benchmark: questions, answer keys, runner and scorer. |
@@ -190,14 +230,15 @@ Early and under active development.
   - all of the above for classes imported from other files;
 - what arrives at each step (the value itself, a property of it, the value stored inside something, or a call's result), and which property;
 - the conditions a value moves under (`if`, `&&`, early returns);
-- forward and backward tracing with `vena-trace`: a readable layout and a flow diagram in the browser for people, and a plain layout for agents.
+- forward and backward tracing with `vena-trace`: a readable layout and a flow diagram in the browser for people, and a plain layout for agents;
+- the real values each step held when your tests ran (`--values`, with `bun test`).
 
 **Not yet:**
 - CommonJS `require()` / `module.exports`: those files are analysed but not linked to each other.
 - Method calls on untyped plain-JS objects are often left unresolved.
 
 **Next:**
-- the real values a variable held when your tests ran, shown on each card.
+- real values from other test runners (Node, Vitest, Jest).
 
 See [`NOTES.md`](src/mds/NOTES.md) for every known gap.
 
