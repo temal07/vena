@@ -11,7 +11,7 @@ import type { Graph, GraphIndex, TraceResult } from "./graph";
 import { joinConditions } from "./conditions";
 import { buildView, isTestFile, type Hop } from "./view";
 import type { StepValues } from "../values/run";
-import { sampleLine } from "../values/display";
+import { sampleLine, type ValuesSource } from "../values/display";
 
 export { isTestFile };
 
@@ -23,6 +23,8 @@ export type PrettyOptions = {
     color?: boolean;
     /** Real values from a test run, by step (see values/run.ts). */
     values?: Map<string, StepValues>;
+    /** Where those values came from (tests by default). */
+    valuesSource?: ValuesSource;
 };
 
 const clip = (text: string, max = 60) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
@@ -34,7 +36,7 @@ export function formatPretty(graph: Graph, index: GraphIndex, result: TraceResul
     const valuesOf = (step: string): string | undefined => {
         const values = options.values?.get(step);
         if (!values) return undefined;
-        const line = sampleLine(values);
+        const line = sampleLine(values, 90, options.valuesSource);
         if (!line) return undefined;
         if (values.kind !== "recorded") return dim(line);
         return seen(line) + (values.count > 1 ? dim(` · ${values.count} times`) : "");

@@ -39,6 +39,8 @@ const USAGE =
     "  --html FILE   write that page to FILE instead of opening it\n" +
     "  --values      run the project's tests (bun test) and show the real values\n" +
     "                each step held; with the readable layout or --open\n" +
+    "  --record      build the app with Vite, with probes on this trace, and record\n" +
+    "                real values while you use it (for projects without tests)\n" +
     "\n" +
     "Output marked `~inferred` passed through a call vena could not resolve, so the\n" +
     "hop is assumed rather than proven. `--strict` omits those.\n" +
@@ -51,7 +53,7 @@ const USAGE =
     "property, or with the whole object.";
 
 /** Flags carry a value or they don't; one set can't drive both cases. */
-const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s", "--plain", "--pretty", "--tests", "--open", "--values"]);
+const BOOL_FLAGS = new Set(["--back", "-b", "--strict", "-s", "--plain", "--pretty", "--tests", "--open", "--values", "--record"]);
 const VALUE_FLAGS = new Set(["--depth", "-d", "--max", "-m", "--html"]);
 
 export type ParsedArgs = {
@@ -67,6 +69,8 @@ export type ParsedArgs = {
     open: boolean;
     /** Run the tests and show what values went by. */
     values: boolean;
+    /** Record values while the app runs (Vite), rather than from tests. */
+    record: boolean;
     /** Write the page here instead (and don't open it). */
     html?: string;
 };
@@ -87,6 +91,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     let tests = false;
     let open = false;
     let values = false;
+    let record = false;
     let html: string | undefined;
 
     for (let i = 0; i < argv.length; i++) {
@@ -104,6 +109,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
             else if (arg === "--tests") tests = true;
             else if (arg === "--open") open = true;
             else if (arg === "--values") values = true;
+            else if (arg === "--record") record = true;
             else strict = true;
             continue;
         }
@@ -128,7 +134,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     }
 
     if (open && html !== undefined) throw new Error("use --open or --html FILE, not both");
-    return { positionals, direction, maxDepth, maxNodes, strict, pretty, tests, open, html, values };
+    return { positionals, direction, maxDepth, maxNodes, strict, pretty, tests, open, html, values, record };
 }
 
 /** The test command `--values` runs, as you'd type it. */
@@ -186,11 +192,31 @@ async function main(): Promise<void> {
     const pretty = args.pretty ?? process.stdout.isTTY === true;
     const { formatPretty } = pretty ? await import("./pretty") : { formatPretty: undefined };
     const color = pretty && !process.env.NO_COLOR;
-    /** `--values`: run the tests with probes on this trace's steps. */
+    /** `--values`: run the tests with probes on this trace's steps.
+     *  `--record`: build the app with them and record while it's used. */
     const valuesFor = async (result: TraceResult): Promise<Map<string, StepValues> | undefined> => {
-        if (!args.values) return undefined;
+        if (!args.values && !args.record) return undefined;
         const view = buildView(graph, index, result, { direction: args.direction, tests: args.tests });
         if (!view) return undefined;
+        if (args.record) {
+            const { recordValues } = await import("../values/record");
+            console.log("vena-trace: building the app with probes on this trace…");
+            const run = await recordValues(view, graph.root, {
+                wait: async (instructions) => {
+                    console.log("");
+                    for (const line of instructions) console.log(line);
+                    console.log("");
+                    process.stdout.write("Press Enter here when you're done. ");
+                    for await (const _ of console) break;
+                    console.log("");
+                },
+            });
+            const seen = [...run.byStep.values()].filter((v) => v.kind === "recorded").length;
+            if (run.error) console.log(`vena-trace: no values: ${run.error}`);
+            else console.log(`vena-trace: ${seen} of ${run.byStep.size} watched steps ran while you used the app (${run.events.length} values recorded).`);
+            console.log("");
+            return run.byStep;
+        }
         const { collectValues } = await import("../values/run");
         console.log(`vena-trace: running ${"`"}${testCommand(graph.root)}${"`"} to see real values…`);
         const run = await collectValues(view, graph.root);
@@ -201,11 +227,11 @@ async function main(): Promise<void> {
         console.log("");
         return run.byStep;
     };
-    if (args.values && !pretty && !args.open && args.html === undefined) {
-        console.log("vena-trace: --values shows in the readable layout (--pretty) or the page (--open); ignoring it here.");
+    if ((args.values || args.record) && !pretty && !args.open && args.html === undefined) {
+        console.log("vena-trace: --values and --record show in the readable layout (--pretty) or the page (--open); ignoring them here.");
     }
     const render = async (result: TraceResult) => formatPretty
-        ? formatPretty(graph, index, result, { direction: args.direction, tests: args.tests, color, values: await valuesFor(result) })
+        ? formatPretty(graph, index, result, { direction: args.direction, tests: args.tests, color, values: await valuesFor(result), valuesSource: args.record ? "app" : "tests" })
         : formatTrace(graph, result);
     const options = {
         direction: args.direction,
@@ -217,7 +243,7 @@ async function main(): Promise<void> {
     const page = args.open || args.html !== undefined
         ? async (result: TraceResult, address: string) => {
             const { formatHtml } = await import("./html");
-            const html = formatHtml(graph, index, result, { direction: args.direction, tests: args.tests, target: address, values: await valuesFor(result) });
+            const html = formatHtml(graph, index, result, { direction: args.direction, tests: args.tests, target: address, values: await valuesFor(result), valuesSource: args.record ? "app" : "tests" });
             const out = args.html ?? join(tmpdir(), "vena-trace", `${address.replace(/[^\w.-]+/g, "_")}${args.direction === "backward" ? "_back" : ""}.html`);
             await Bun.write(out, html);
             if (args.html !== undefined) {

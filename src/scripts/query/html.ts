@@ -16,7 +16,7 @@ import type { Graph, GraphIndex, GraphNode, TraceResult } from "./graph";
 import { joinConditions } from "./conditions";
 import { buildView, sourceLines, type Hop, type Part } from "./view";
 import type { StepValues } from "../values/run";
-import { shortSamples } from "../values/display";
+import { neverText, shortSamples, type ValuesSource } from "../values/display";
 
 export type HtmlOptions = {
     direction: "forward" | "backward";
@@ -25,6 +25,8 @@ export type HtmlOptions = {
     target: string;
     /** Real values from a test run, by step (see values/run.ts). */
     values?: Map<string, StepValues>;
+    /** Where those values came from (tests by default). */
+    valuesSource?: ValuesSource;
 };
 
 type PageNode = { name: string; kind: string; file: string; path: string; line: number };
@@ -90,6 +92,8 @@ export function formatHtml(graph: Graph, index: GraphIndex, result: TraceResult,
         stepCount: view.stepCount,
         code,
         values,
+        never: neverText(options.valuesSource ?? "tests"),
+        seenIn: options.valuesSource === "app" ? "Seen while you used the app" : "Seen in tests",
     };
     // Safe inside <script>: no `</script>`, and the two line separators JSON
     // allows but JavaScript once didn't.
@@ -245,7 +249,7 @@ aside .empty { padding: 16px; color: var(--muted); }
   function valuesBox(step) {
     const v = data.values && data.values[step];
     if (!v || v.kind === "missed") return null;
-    if (v.kind === "never") return el("div", "vals never", "never ran in tests");
+    if (v.kind === "never") return el("div", "vals never", data.never);
     const box = el("div", "vals");
     const shown = v.short.slice(0, 2);
     shown.forEach((s, i) => { if (i) box.append(el("br")); box.append(s); });
@@ -488,11 +492,11 @@ aside .empty { padding: 16px; color: var(--muted); }
     const v = data.values && data.values[entry.step];
     if (v && v.kind === "recorded") {
       const box = el("div", "vals");
-      box.append(el("h3", null, "Seen in tests · " + v.count + (v.count === 1 ? " time" : " times") + (v.samples.length > 1 ? ", " + v.samples.length + " different" : "")));
+      box.append(el("h3", null, data.seenIn + " · " + v.count + (v.count === 1 ? " time" : " times") + (v.samples.length > 1 ? ", " + v.samples.length + " different" : "")));
       for (const s of v.samples) box.append(el("div", null, s));
       head.append(box);
     } else if (v && v.kind === "never") {
-      const box = el("div", "vals never"); box.append(el("div", null, "Never ran in tests: no test reached this step.")); head.append(box);
+      const box = el("div", "vals never"); box.append(el("div", null, data.never.charAt(0).toUpperCase() + data.never.slice(1) + ".")); head.append(box);
     } else if (v && v.kind === "missed") {
       const box = el("div", "vals never"); box.append(el("div", null, "Couldn't watch this step: " + v.why)); head.append(box);
     }

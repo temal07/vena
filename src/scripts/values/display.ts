@@ -5,6 +5,12 @@
  */
 import type { StepValues } from "./run";
 
+/** Where values came from: a test run, or the app while someone used it. */
+export type ValuesSource = "tests" | "app";
+
+/** What to say about a step that was watched and never reached. */
+export const neverText = (source: ValuesSource) => (source === "app" ? "didn't run while you used the app" : "never ran in tests");
+
 /** A long absolute path in a sample, cut to its last two parts:
  *  `"/var/folders/8h/…/T/vena-test-1/m.ts"` → `"…/vena-test-1/m.ts"`. */
 export function shortPaths(sample: string): string {
@@ -16,8 +22,8 @@ export function shortPaths(sample: string): string {
 }
 
 /** Samples, as many as fit on a line, then how many more. */
-export function sampleLine(values: StepValues, max = 90): string | undefined {
-    if (values.kind === "never") return "never ran in tests";
+export function sampleLine(values: StepValues, max = 90, source: ValuesSource = "tests"): string | undefined {
+    if (values.kind === "never") return neverText(source);
     if (values.kind === "missed") return undefined;
     let text = "e.g. ";
     let shown = 0;
