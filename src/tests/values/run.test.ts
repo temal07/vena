@@ -101,3 +101,28 @@ test("parseArgs: --values", () => {
     expect(parseArgs(["x"]).values).toBe(false);
     expect(parseArgs(["x", "--values"]).values).toBe(true);
 });
+
+test("values: --run records from any bun command, and a script can just finish", async () => {
+    const { runCommand } = await import('../../scripts/values/command');
+    const dir = await project({ "cart.ts": CART, "main.ts": `import { cartTotal } from "./cart";\nconsole.log(cartTotal([{ price: 2, qty: 5 }]));\n` });
+    try {
+        const { graph } = await analyse(dir);
+        const index = indexGraph(graph as Graph);
+        const [start] = resolveTarget(graph as Graph, "cart.ts:2:total");
+        const view = buildView(graph as Graph, index, traverse(graph as Graph, index, start!), { direction: "forward" })!;
+        let waited = false;
+        const run = await runCommand(view, dir, "bun main.ts > /dev/null", { wait: () => new Promise((resolve) => { waited = true; setTimeout(resolve, 10_000); }) });
+        expect(run.finished).toBe(true);
+        expect(run.error).toBeUndefined();
+        expect(run.byStep.get("start")).toEqual({ kind: "recorded", count: 1, samples: ["10"] });
+        expect(run.events.map((e) => e.value)).toContain("10");
+        expect(waited).toBe(true);
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
+});
+
+test("parseArgs: --run takes a command", () => {
+    expect(parseArgs(["x", "--run", "bun src/server.ts"]).run).toBe("bun src/server.ts");
+    expect(() => parseArgs(["x", "--run"])).toThrow("--run needs a command");
+});
