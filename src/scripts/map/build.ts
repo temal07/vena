@@ -28,11 +28,15 @@ import { isProjectSource } from "../analyse";
  *  starts from outside. Anything else it's handed to (`.map(f)`,
  *  `ts.forEachChild(node, visit)`) runs it right away, as part of the caller. */
 const LATER = /^(on[A-Z]\w*|on|once|addEventListener|addListener|subscribe|listen|serve|createServer|use|get|post|put|patch|delete|del|all|head|options|route|handle|register\w*|setTimeout|setInterval|setImmediate|queueMicrotask|requestAnimationFrame|requestIdleCallback|plugin|command|action|watch|observe|define\w*|createRoot|render)$/;
+/** Looking at the page, or reading a reply that already came back: nothing
+ *  leaves through these. */
+const PAGE_READS = /^(querySelector|querySelectorAll|getElementById|getElementsBy\w+|getAttribute|hasAttribute|getBoundingClientRect|getComputedStyle|closest|matches|contains|preventDefault|stopPropagation|json|text|blob|arrayBuffer|formData|addEventListener|removeEventListener|addListener|removeListener)$/;
 /** The language's own everyday methods, on lists, text and promises. */
 const EVERYDAY = /^(map|flatMap|filter|forEach|some|every|find|findIndex|findLast|reduce|includes|indexOf|join|split|push|pop|shift|unshift|slice|splice|concat|sort|reverse|at|keys|values|entries|toString|trim|trimStart|trimEnd|replace|replaceAll|toLowerCase|toUpperCase|startsWith|endsWith|padStart|padEnd|match|test|then|catch|finally|toFixed|toISOString|getTime)$/;
 /** Outside calls that only work something out (paths, timing), or answer a
  *  yes/no question: nothing leaves through them. Kept, but shown quietly. */
-const HELPER_MODULES = new Set(["path", "url", "util", "os", "querystring", "assert", "performance"]);
+const HELPER_MODULES = new Set(["path", "url", "URL", "URLSearchParams", "TextEncoder", "TextDecoder", "util", "os", "querystring", "assert", "performance",
+    "setTimeout", "clearTimeout", "setInterval", "clearInterval", "setImmediate", "queueMicrotask", "requestAnimationFrame", "cancelAnimationFrame"]);
 const SOURCE = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/;
 const TEST = /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright)\/|\.(test|spec)\.[a-z]+$/;
 /** Tool settings (`jest.config.ts`, `vite.config.js`, `jest.preset.js`): they
@@ -272,6 +276,15 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
         return undefined;
     };
 
+    /** A name that isn't a global at all, just one the checker couldn't
+     *  place: a parameter or variable of yours. */
+    const isLocalName = (id: ts.Identifier): boolean => {
+        for (let n: ts.Node = id.parent; n; n = n.parent) {
+            if (isFunctionLike(n) && n.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === id.text)) return true;
+        }
+        return false;
+    };
+
     type Callee =
         | { kind: "box"; id: string }
         | { kind: "core" }
@@ -299,21 +312,33 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
         // written (`fs`, `express`, even when it isn't installed), or the
         // global it starts at (console, Bun, document, fetch).
         const viaImport = rootId && moduleOf(rootId);
-        if (!decl && !viaImport) return { kind: "unknown" };
-        let to = viaImport;
+        // A global nothing declares (`chrome`, `browser` without their types
+        // installed) is still the platform's, not yours.
+        const rootSym = rootId && checker.getSymbolAtLocation(rootId);
+        const undeclaredGlobal = rootId && !rootSym && !isLocalName(rootId) ? rootId.text : undefined;
+        if (!decl && !viaImport && !undeclaredGlobal) return { kind: "unknown" };
+        let to = viaImport ?? undeclaredGlobal;
         if (!to && rootId) {
-            const rootDecl = checker.getSymbolAtLocation(rootId)?.declarations?.[0];
+            const rootDecl = rootSym?.declarations?.[0];
             if (rootDecl && !fileSet.has(rootDecl.getSourceFile().fileName)) to = rootId.text;
         }
-        to ??= (decl && packageOf(decl.getSourceFile().fileName)) ?? (decl && /lib\.dom/.test(decl.getSourceFile().fileName) ? "browser" : "outside");
-        to = to === "bun" ? "Bun" : to;
+        const declFile = decl?.getSourceFile().fileName ?? "";
+        to ??= /\/typescript\/lib\/lib\.(dom|webworker)/.test(declFile) ? "browser" : packageOf(declFile) ?? "outside";
+        to = to === "bun" ? "Bun" : to === "document" ? "the page" : to;
+        if (to === "browser" && ts.isPropertyAccessExpression(expr) && !/^(fetch|Response|Request|URL|Headers)$/.test(rootId?.text ?? "")) {
+            const owner = decl?.parent && ts.isInterfaceDeclaration(decl.parent) ? decl.parent.name.text : "";
+            if (/Element|Node|Document|DOMTokenList|EventTarget|CSSStyle/.test(owner)) to = "the page";
+        }
         return { kind: "outside", to, call: calleeText(expr) };
     };
 
     /** `app.get("/users/:id")`: the call, and its first string argument if any. */
     const howHanded = (call: ts.CallExpression | ts.NewExpression) => {
         const first = call.arguments?.find((a) => ts.isStringLiteralLike(a));
-        return `${calleeText(call.expression)}(${first ? JSON.stringify((first as ts.StringLiteralLike).text) : ""})`;
+        const callee = calleeText(call.expression);
+        // `chrome.runtime.onMessage.addListener(fn)` reads best as the event itself.
+        if (!first && /\.addListener$/.test(callee)) return callee.replace(/\.addListener$/, "");
+        return `${callee}(${first ? JSON.stringify((first as ts.StringLiteralLike).text) : ""})`;
     };
     /** The call a function is handed to directly, as an argument or as a
      *  property of an object argument: `plugin({ setup(build) {} })`. */
@@ -442,6 +467,12 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
         return out.length ? out : undefined;
     };
 
+    const boxOfName = (id: ts.Identifier): string | undefined => {
+        const decl = resolve(id)?.valueDeclaration;
+        const fn = decl && functionOfDecl(decl);
+        return fn ? boxOf.get(fn) : undefined;
+    };
+
     const argsText = (call: ts.CallExpression | ts.NewExpression, sf: ts.SourceFile) =>
         `(${(call.arguments ?? []).map((a) => clip(oneLine(a.getText(sf)), 28)).join(", ")})`;
 
@@ -464,7 +495,12 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
                     boxes[owner]!.steps.push({ type: "call", to: c.id, line, args: argsText(node, sf), gets, when });
                     if (!boxes[c.id]!.calledBy.includes(owner)) boxes[c.id]!.calledBy.push(owner);
                 } else if (c.kind === "outside") {
-                    const helper = HELPER_MODULES.has(c.to) || gets === "boolean";
+                    const method = ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : "";
+                    // Handing over a function to call later is how something
+                    // starts, not data leaving.
+                    const handsOverFunction = (node.arguments ?? []).some((a) => isFunctionLike(a) || (ts.isIdentifier(a) && !!boxOfName(a)));
+                    const helper = HELPER_MODULES.has(c.to) || gets === "boolean" || (handsOverFunction && keepsForLater(node)) ||
+                        ((c.to === "browser" || c.to === "the page") && (PAGE_READS.test(method) || EVERYDAY.test(method)));
                     boxes[owner]!.steps.push({ type: "exit", to: c.to, call: c.call, line, args: argsText(node, sf), gets, when, ...(helper ? { helper } : {}) });
                     // A function of yours handed over by name: `addEventListener("click", onClick)`
                     // starts later; `ts.forEachChild(node, visit)` runs it now, from here.

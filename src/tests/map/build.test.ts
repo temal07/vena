@@ -61,7 +61,8 @@ describe("a backend", () => {
         expect(map.starts.some((s) => map.boxes[s.box]!.name === "checkLogin" && s.how === `app.get("/users/:id")`)).toBe(true);
     });
     test("data leaves through packages that aren't even installed", () => {
-        expect(exitsOf(map, "server.js")).toEqual(["express:express", "express:app.get", "express:app.listen"]);
+        // Registering a route is how something starts, not data leaving.
+        expect(exitsOf(map, "server.js")).toEqual(["express:express", "express:app.listen"]);
         // `db` is made in db.js by `new pg.Pool()`, so querying it goes to pg.
         expect(exitsOf(map, "loadUser")).toEqual(["pg:db.query"]);
     });
@@ -135,6 +136,42 @@ describe("a browser page", () => {
         expect(map.starts.find((s) => s.kind === "handed")).toMatchObject({ how: `document.querySelector().addEventListener("click")` });
         expect(callsOf(map, "onClick")).toEqual(["save"]);
         expect(exitsOf(map, "save")).toEqual(["localStorage:localStorage.setItem"]);
+    });
+});
+
+describe("a browser extension, without Chrome's types installed", () => {
+    const map = buildMap(project({
+        "src/background.ts": [
+            `async function remember(tabId: number, url: string) {`,
+            `  await chrome.storage.local.set({ [tabId]: url });`,
+            `  await fetch("https://example.com/seen", { method: "POST", body: url });`,
+            `}`,
+            `chrome.tabs.onUpdated.addListener((tabId: number, info: { url?: string }) => {`,
+            `  if (info.url) remember(tabId, info.url);`,
+            `});`,
+        ].join("\n"),
+        "src/popup.ts": [
+            `function show(items: string[]) {`,
+            `  const list = document.querySelector("ul")!;`,
+            `  for (const item of items) list.appendChild(Object.assign(document.createElement("li"), { textContent: item }));`,
+            `}`,
+            `document.getElementById("go")!.addEventListener("click", async () => {`,
+            `  const { seen } = await chrome.storage.local.get("seen");`,
+            `  show(seen);`,
+            `});`,
+        ].join("\n"),
+        "tsconfig.json": `{ "compilerOptions": { "lib": ["dom", "esnext"] } }`,
+    }));
+    test("Chrome's events start things, named by the event", () => {
+        const hows = map.starts.filter((s) => s.kind === "handed").map((s) => s.how).sort();
+        expect(hows).toEqual([`chrome.tabs.onUpdated`, `document.getElementById().addEventListener("click")`]);
+    });
+    test("storage and the network are where data leaves; registering a listener isn't", () => {
+        expect(exitsOf(map, "remember")).toEqual(["chrome:chrome.storage.local.set", "fetch:fetch"]);
+        expect(exitsOf(map, "src/background.ts")).toEqual([]);
+    });
+    test("changing the page leaves to the page; looking at it doesn't", () => {
+        expect(exitsOf(map, "show")).toEqual(["the page:list.appendChild", "the page:document.createElement"]);
     });
 });
 
