@@ -70,6 +70,37 @@ describe("a backend", () => {
     });
 });
 
+describe("a backend set up the usual ways", () => {
+    const map = buildMap(project({
+        "src/main.ts": [
+            `import express, { Request, Response } from "express";`,
+            `import auth from "./auth";`,
+            `import { getArticles } from "./articles";`,
+            `const router = express.Router();`,
+            `router.get("/articles", auth.optional, async (req: Request, res: Response) => {`,
+            `  res.json(await getArticles(req.query));`,
+            `});`,
+            `express().use(router).listen(3000);`,
+        ].join("\n"),
+        "src/auth.ts": `import { expressjwt as jwt } from "express-jwt";\nexport default { optional: jwt({ credentialsRequired: false }) };\n`,
+        "src/prisma.ts": `import { PrismaClient } from "@prisma/client";\ndeclare const global: { prisma?: PrismaClient };\nconst prisma = global.prisma || new PrismaClient();\nexport default prisma;\n`,
+        "src/articles.ts": `import prisma from "./prisma";\nexport async function getArticles(query: any) {\n  const articles = await prisma.article.findMany({ where: query });\n  return articles.map((a: any) => a.title).join(", ");\n}\n`,
+        "jest.config.ts": `import { readFileSync } from "fs";\nexport default JSON.parse(readFileSync("x", "utf8"));\n`,
+        "e2e/setup.ts": `console.log("starting");\n`,
+    }));
+    const route = map.starts.find((s) => s.how === `router.get("/articles")`)!;
+    test("middleware handed in ahead of the handler runs first", () => {
+        expect(route.before).toEqual([{ name: "auth.optional", to: "express-jwt" }]);
+    });
+    test("a typed parameter belongs to its package; a client made behind || too", () => {
+        expect(exitsOf(map, map.boxes[route.box]!.name)).toEqual(["express:res.json"]);
+        expect(exitsOf(map, "getArticles")).toEqual(["@prisma/client:prisma.article.findMany"]);
+    });
+    test("config files and end-to-end tests aren't starts", () => {
+        expect(map.starts.filter((s) => s.kind === "run").map((s) => s.how)).toEqual(["runs src/main.ts"]);
+    });
+});
+
 describe("what counts as leaving", () => {
     const map = buildMap(project({
         "main.ts": [

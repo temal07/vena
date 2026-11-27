@@ -28,11 +28,16 @@ import { isProjectSource } from "../analyse";
  *  starts from outside. Anything else it's handed to (`.map(f)`,
  *  `ts.forEachChild(node, visit)`) runs it right away, as part of the caller. */
 const LATER = /^(on[A-Z]\w*|on|once|addEventListener|addListener|subscribe|listen|serve|createServer|use|get|post|put|patch|delete|del|all|head|options|route|handle|register\w*|setTimeout|setInterval|setImmediate|queueMicrotask|requestAnimationFrame|requestIdleCallback|plugin|command|action|watch|observe|define\w*|createRoot|render)$/;
+/** The language's own everyday methods, on lists, text and promises. */
+const EVERYDAY = /^(map|flatMap|filter|forEach|some|every|find|findIndex|findLast|reduce|includes|indexOf|join|split|push|pop|shift|unshift|slice|splice|concat|sort|reverse|at|keys|values|entries|toString|trim|trimStart|trimEnd|replace|replaceAll|toLowerCase|toUpperCase|startsWith|endsWith|padStart|padEnd|match|test|then|catch|finally|toFixed|toISOString|getTime)$/;
 /** Outside calls that only work something out (paths, timing), or answer a
  *  yes/no question: nothing leaves through them. Kept, but shown quietly. */
 const HELPER_MODULES = new Set(["path", "url", "util", "os", "querystring", "assert", "performance"]);
 const SOURCE = /\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/;
-const TEST = /(^|\/)(tests?|__tests__)\/|\.(test|spec)\.[a-z]+$/;
+const TEST = /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright)\/|\.(test|spec)\.[a-z]+$/;
+/** Tool settings (`jest.config.ts`, `vite.config.js`, `jest.preset.js`): they
+ *  run, but only inside the tool, not as part of the app. */
+const CONFIG = /(^|\/)[^/]*[.-](config|preset|setup)\.[cm]?[jt]sx?$/;
 
 export type Condition = { kind: "if" | "else" | "loop" | "catch" | "case" | "and"; text: string };
 
@@ -86,6 +91,10 @@ export type Start = {
     /** How it starts, in words or code: `runs src/cli.ts`, `app.get("/users/:id")`. */
     how: string;
     kind: "run" | "handed";
+    /** Handed over in the same call, ahead of it, so it runs first: the
+     *  `checkLogin` in `app.get("/users/:id", checkLogin, handler)`. A box of
+     *  yours, or something from outside (`auth.required`, from express-jwt). */
+    before?: { name: string; box?: string; to?: string }[];
 };
 
 export type ProjectMap = {
@@ -166,7 +175,8 @@ function docOf(node: ts.Node, sf: ts.SourceFile): string | undefined {
     if (!last) return undefined;
     const text = sf.text.slice(last.pos + 3, last.end - 2)
         .split("\n").map((l) => l.replace(/^\s*\*\s?/, "")).join("\n").trim();
-    const para = text.split(/\n\s*\n/)[0]!.replace(/\s+/g, " ");
+    // Up to the first blank line or `@tag` line (`@route`, `@param`, `@returns`).
+    const para = text.split(/\n\s*\n|\n\s*@|^@/)[0]!.replace(/\s+/g, " ").trim();
     const sentence = para.match(/^.*?[.!?](\s|$)/)?.[0]?.trim() ?? para;
     return sentence ? clip(sentence, 160) : undefined;
 }
@@ -235,11 +245,29 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
             if (!real) return undefined;
             decl = real;
         }
-        if (depth < 3 && ts.isVariableDeclaration(decl) && decl.initializer && fileSet.has(decl.getSourceFile().fileName)) {
-            let init: ts.Expression = decl.initializer;
-            while (ts.isAwaitExpression(init) || ts.isParenthesizedExpression(init)) init = init.expression;
-            const made = (ts.isCallExpression(init) || ts.isNewExpression(init)) ? rootIdentifier(init.expression) : undefined;
-            if (made) return moduleOf(made, depth + 1);
+        if (depth >= 3 || !fileSet.has(decl.getSourceFile().fileName)) return undefined;
+        // Its declared type comes from a package: `(res: Response)` with
+        // Response imported from express.
+        if ((ts.isParameter(decl) || ts.isVariableDeclaration(decl)) && decl.type && ts.isTypeReferenceNode(decl.type)) {
+            let name: ts.EntityName = decl.type.typeName;
+            while (ts.isQualifiedName(name)) name = name.left;
+            const from = moduleOf(name, depth + 1);
+            if (from) return from;
+        }
+        // Made by something from a package: `express()`, `new pg.Pool()`,
+        // `global.prisma || new PrismaClient()`.
+        if (ts.isVariableDeclaration(decl) && decl.initializer) {
+            const made = (e: ts.Expression): string | undefined => {
+                while (ts.isAwaitExpression(e) || ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+                if (ts.isBinaryExpression(e) && [ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(e.operatorToken.kind)) return made(e.right) ?? made(e.left);
+                if (ts.isConditionalExpression(e)) return made(e.whenTrue) ?? made(e.whenFalse);
+                if (ts.isCallExpression(e) || ts.isNewExpression(e)) {
+                    const id = rootIdentifier(e.expression);
+                    return id ? moduleOf(id, depth + 1) : undefined;
+                }
+                return undefined;
+            };
+            return made(decl.initializer);
         }
         return undefined;
     };
@@ -262,6 +290,11 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
             return id ? { kind: "box", id } : { kind: "unknown" };
         }
         if (decl && outsideKind(decl) === "core") return { kind: "core" };
+        if (ts.isIdentifier(expr) && expr.text === "require") return { kind: "core" };
+        // Without the package's types, `articles.map(...)` on a list a package
+        // gave back can't be told from the package's own methods by type. The
+        // language's everyday methods are recognised by name instead.
+        if (!decl && ts.isPropertyAccessExpression(expr) && EVERYDAY.test(expr.name.text)) return { kind: "core" };
         // Who it goes to: the module the call's first name comes from, as
         // written (`fs`, `express`, even when it isn't installed), or the
         // global it starts at (console, Bun, document, fetch).
@@ -383,6 +416,32 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
         return undefined;
     };
 
+    /** The functions handed to the same call ahead of `arg`. */
+    const runsBefore = (call: ts.CallExpression | ts.NewExpression, arg: ts.Node): Start["before"] => {
+        const out: NonNullable<Start["before"]> = [];
+        for (const a of call.arguments ?? []) {
+            if (a === arg || (arg.pos >= a.pos && arg.end <= a.end)) break;
+            if (ts.isStringLiteralLike(a) || ts.isNumericLiteral(a) || ts.isObjectLiteralExpression(a)) continue;
+            const name = clip(oneLine(a.getText(a.getSourceFile())), 40);
+            const target = ts.isPropertyAccessExpression(a) ? a.name : ts.isIdentifier(a) ? a : undefined;
+            const sym = target && resolve(target);
+            const decl = sym?.valueDeclaration ?? sym?.declarations?.[0];
+            const fn = decl && functionOfDecl(decl);
+            const box = fn && boxOf.get(fn);
+            if (box) { out.push({ name, box }); continue; }
+            // Made by a package, maybe through a file of yours: `auth.required = jwt({...})`.
+            let to: string | undefined;
+            if (decl && (ts.isPropertyAssignment(decl) || ts.isVariableDeclaration(decl)) && decl.initializer && (ts.isCallExpression(decl.initializer) || ts.isNewExpression(decl.initializer))) {
+                const id = rootIdentifier(decl.initializer.expression);
+                to = id && moduleOf(id);
+            }
+            const id = rootIdentifier(a as ts.Expression);
+            to ??= id && moduleOf(id);
+            out.push({ name, ...(to ? { to } : {}) });
+        }
+        return out.length ? out : undefined;
+    };
+
     const argsText = (call: ts.CallExpression | ts.NewExpression, sf: ts.SourceFile) =>
         `(${(call.arguments ?? []).map((a) => clip(oneLine(a.getText(sf)), 28)).join(", ")})`;
 
@@ -391,7 +450,7 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
             if (node !== ownerNode && boxOf.has(node)) {
                 const id = boxOf.get(node)!;
                 const to = handedTo(node);
-                if (to) starts.push({ box: id, how: howHanded(to), kind: "handed" });
+                if (to) starts.push({ box: id, how: howHanded(to), kind: "handed", before: runsBefore(to, node) });
                 ts.forEachChild(node, (child) => walk(child, id, node));
                 return;
             }
@@ -416,7 +475,7 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
                         const fn = decl && functionOfDecl(decl);
                         const id = fn && boxOf.get(fn);
                         if (!id) continue;
-                        if (later) starts.push({ box: id, how: howHanded(node), kind: "handed" });
+                        if (later) starts.push({ box: id, how: howHanded(node), kind: "handed", before: runsBefore(node, arg) });
                         else {
                             boxes[owner]!.steps.push({ type: "call", to: id, line, args: `(via ${c.call})`, when });
                             if (!boxes[id]!.calledBy.includes(owner)) boxes[id]!.calledBy.push(owner);
@@ -464,6 +523,7 @@ export function buildMap(root: string, options: MapOptions = {}): ProjectMap {
     for (const sf of [...sources].reverse()) {
         const id = boxOf.get(sf)!;
         if (boxes[id]!.steps.length === 0) continue;
+        if (CONFIG.test(rel(sf)) && !named.has(sf.fileName)) continue;
         if (named.has(sf.fileName)) starts.unshift({ box: id, how: `runs as ${named.get(sf.fileName)}`, kind: "run" });
         else if (!imported.has(sf.fileName)) starts.unshift({ box: id, how: `runs ${rel(sf)}`, kind: "run" });
     }
