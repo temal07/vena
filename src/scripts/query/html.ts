@@ -15,12 +15,18 @@ import { relative } from "path";
 import type { Graph, GraphIndex, GraphNode, TraceResult } from "./graph";
 import { joinConditions } from "./conditions";
 import { buildView, sourceLines, type Hop, type Part } from "./view";
+import type { StepValues } from "../values/run";
+import { neverText, shortSamples, type ValuesSource } from "../values/display";
 
 export type HtmlOptions = {
     direction: "forward" | "backward";
     tests?: boolean;
     /** The vena-trace target, shown in the page and used for copy-able commands. */
     target: string;
+    /** Real values from a test run, by step (see values/run.ts). */
+    values?: Map<string, StepValues>;
+    /** Where those values came from (tests by default). */
+    valuesSource?: ValuesSource;
 };
 
 type PageNode = { name: string; kind: string; file: string; path: string; line: number };
@@ -65,7 +71,9 @@ export function formatHtml(graph: Graph, index: GraphIndex, result: TraceResult,
         repeat: h.repeat,
         children: h.children.map(hop),
     });
-    const part = (p: Part): PagePart => ({ ...p, node: node(p.node) });
+    const part = (p: Part, i: number): PagePart & { step: string } => ({ ...p, node: node(p.node), step: `part:${i}` });
+    const values = options.values && Object.fromEntries([...options.values].map(([step, v]) =>
+        [step, v.kind === "recorded" ? { ...v, short: shortSamples(v.samples) } : v]));
 
     const data = {
         target: options.target,
@@ -83,6 +91,9 @@ export function formatHtml(graph: Graph, index: GraphIndex, result: TraceResult,
         truncated: view.truncated,
         stepCount: view.stepCount,
         code,
+        values,
+        never: neverText(options.valuesSource ?? "tests"),
+        seenIn: options.valuesSource === "app" ? "Seen while you used the app" : "Seen in tests",
     };
     // Safe inside <script>: no `</script>`, and the two line separators JSON
     // allows but JavaScript once didn't.
@@ -102,6 +113,7 @@ const PAGE = String.raw`<!doctype html>
   --bg: #f6f7f9; --surface: #ffffff; --surface-2: #f0f2f5; --text: #1b1f24; --muted: #5f6b7a;
   --line: #d5dbe3; --edge: #9aa6b5; --accent: #3b6fe0; --accent-soft: #e6eefc;
   --cond-bg: #fff4d6; --cond-text: #7a5300; --code-hl: #fff4d6; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.08);
+  --ok: #2f9e5b; --ok-text: #1d6b3c;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -109,12 +121,14 @@ const PAGE = String.raw`<!doctype html>
     --bg: #111418; --surface: #1a1f26; --surface-2: #222831; --text: #e6e9ee; --muted: #94a0b0;
     --line: #2e3640; --edge: #5b6676; --accent: #7aa2ff; --accent-soft: #1f2b45;
     --cond-bg: #3a2f12; --cond-text: #f3cf73; --code-hl: #3a2f12; --shadow: 0 1px 2px rgba(0,0,0,.4);
+    --ok: #3fbf74; --ok-text: #8fe0ae;
   }
 }
 :root[data-theme="dark"] {
   --bg: #111418; --surface: #1a1f26; --surface-2: #222831; --text: #e6e9ee; --muted: #94a0b0;
   --line: #2e3640; --edge: #5b6676; --accent: #7aa2ff; --accent-soft: #1f2b45;
   --cond-bg: #3a2f12; --cond-text: #f3cf73; --code-hl: #3a2f12; --shadow: 0 1px 2px rgba(0,0,0,.4);
+  --ok: #3fbf74; --ok-text: #8fe0ae;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
@@ -149,6 +163,13 @@ svg#edges path.into-start { stroke: var(--accent); }
 .card .detail { font-family: var(--mono); font-size: 12px; margin-top: 5px; color: var(--text); overflow-wrap: anywhere; }
 .card .sub { font-size: 12px; color: var(--muted); margin-top: 5px; overflow-wrap: anywhere; }
 .card .sub b { color: var(--text); font-weight: 600; font-family: var(--mono); }
+.card .vals { margin-top: 7px; border-left: 2px solid var(--ok); padding: 1px 0 1px 8px; font-family: var(--mono); font-size: 11.5px; color: var(--ok-text); overflow-wrap: anywhere; }
+.card .vals .count { color: var(--muted); font-family: system-ui, sans-serif; }
+.card .vals.never { border-left-color: var(--line); color: var(--muted); font-family: system-ui, sans-serif; }
+aside .vals { margin-top: 10px; }
+aside .vals h3 { margin: 0 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+aside .vals div { font-family: var(--mono); font-size: 12px; color: var(--ok-text); border-left: 2px solid var(--ok); padding: 2px 8px; margin-bottom: 3px; overflow-wrap: anywhere; }
+aside .vals.never div { color: var(--muted); border-left-color: var(--line); font-family: system-ui, sans-serif; }
 .card .more { display: block; width: 100%; margin-top: 8px; padding: 4px 8px; font-size: 12px; color: var(--accent); background: transparent; border: 1px dashed var(--line); }
 .card .more:hover { border-color: var(--accent); }
 .badge { display: inline-block; font-size: 11px; border-radius: 999px; padding: 1px 7px; margin-left: 6px; vertical-align: 1px; background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); font-family: system-ui, sans-serif; font-weight: 500; }
@@ -224,9 +245,24 @@ aside .empty { padding: 16px; color: var(--muted); }
   // Opened to two levels at first; every card with more after it can open it.
   const OPEN_DEPTH = 2;
 
+  /** What a step held in the tests: a few values, or that it never ran. */
+  function valuesBox(step) {
+    const v = data.values && data.values[step];
+    if (!v || v.kind === "missed") return null;
+    if (v.kind === "never") return el("div", "vals never", data.never);
+    const box = el("div", "vals");
+    const shown = v.short.slice(0, 2);
+    shown.forEach((s, i) => { if (i) box.append(el("br")); box.append(s); });
+    const rest = v.short.length - shown.length;
+    box.append(el("span", "count", (rest > 0 ? "  +" + rest + " more" : "") + (v.count > 1 ? "  · " + v.count + " times" : "")));
+    return box;
+  }
+
   function card(kind, item, depth, parent) {
     const c = el("div", "card " + kind);
-    const entry = { el: c, item, kind, parent, children: [], depth, open: depth < OPEN_DEPTH };
+    const step = kind === "hop" ? item.key : kind === "start" ? "start" : item.step;
+    const entry = { el: c, item, kind, parent, children: [], depth, open: depth < OPEN_DEPTH, step };
+    const vals = valuesBox(step);
     if (kind === "hop") {
       if (item.inferred) c.classList.add("assumed");
       for (const cond of item.conditions) c.append(el("div", "cond", cond));
@@ -237,6 +273,7 @@ aside .empty { padding: 16px; color: var(--muted); }
       c.append(name, el("div", "where", item.node.file + ":" + item.line));
       if (item.detail) c.append(el("div", "detail", item.detail));
       if (item.repeat && item.repeat.again) c.append(el("div", "sub", "Continues as shown at ◆ " + item.repeat.label + ". Click to jump there."));
+      if (vals) c.append(vals);
       if (item.children.length) {
         const more = el("button", "more");
         const count = (h) => h.children.reduce((n, k) => n + 1 + count(k), 0);
@@ -258,6 +295,7 @@ aside .empty { padding: 16px; color: var(--muted); }
     } else if (kind === "start") {
       c.append(el("div", "lead", data.startDescribe), el("div", "name", data.start.name), el("div", "where", data.startPlace));
       if (data.definition) c.append(el("div", "detail", "= " + data.definition));
+      if (vals) c.append(vals);
     } else if (kind === "part") {
       c.append(el("div", "name", item.name), el("div", "where", item.describe + "  " + item.node.file + ":" + item.node.line));
       if (item.at) c.append(el("div", "sub", "passed in at " + item.at));
@@ -273,6 +311,7 @@ aside .empty { padding: 16px; color: var(--muted); }
         if (item.feedersInTests) sub.append(" · +" + item.feedersInTests + " in tests");
         c.append(sub);
       }
+      if (vals) c.append(vals);
     }
     c.addEventListener("click", (ev) => { ev.stopPropagation(); select(entry); });
     stage.append(c);
@@ -450,6 +489,17 @@ aside .empty { padding: 16px; color: var(--muted); }
     row.append(titles, close); head.append(row);
     const conds = entry.kind === "hop" ? entry.item.conditions : [];
     if (conds.length) { const box = el("div", "conds"); for (const c of conds) box.append(el("div", null, c)); head.append(box); }
+    const v = data.values && data.values[entry.step];
+    if (v && v.kind === "recorded") {
+      const box = el("div", "vals");
+      box.append(el("h3", null, data.seenIn + " · " + v.count + (v.count === 1 ? " time" : " times") + (v.samples.length > 1 ? ", " + v.samples.length + " different" : "")));
+      for (const s of v.samples) box.append(el("div", null, s));
+      head.append(box);
+    } else if (v && v.kind === "never") {
+      const box = el("div", "vals never"); box.append(el("div", null, data.never.charAt(0).toUpperCase() + data.never.slice(1) + ".")); head.append(box);
+    } else if (v && v.kind === "missed") {
+      const box = el("div", "vals never"); box.append(el("div", null, "Couldn't watch this step: " + v.why)); head.append(box);
+    }
     const actions = el("div", "actions");
     const open = el("button", null, "Open in editor");
     open.onclick = () => { location.href = editorSel.value + "://file" + encodeURI(node.path) + ":" + line; };

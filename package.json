@@ -7,6 +7,9 @@
     "vena": "./src/scripts/flow.ts",
     "vena-trace": "./src/scripts/query/cli.ts"
   },
+  "scripts": {
+    "test": "bun test ./src/tests"
+  },
   "devDependencies": {
     "@types/bun": "latest"
   },

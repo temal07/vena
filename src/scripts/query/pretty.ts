@@ -10,6 +10,8 @@
 import type { Graph, GraphIndex, TraceResult } from "./graph";
 import { joinConditions } from "./conditions";
 import { buildView, isTestFile, type Hop } from "./view";
+import type { StepValues } from "../values/run";
+import { sampleLine, type ValuesSource } from "../values/display";
 
 export { isTestFile };
 
@@ -19,13 +21,26 @@ export type PrettyOptions = {
     tests?: boolean;
     /** ANSI colours. */
     color?: boolean;
+    /** Real values from a test run, by step (see values/run.ts). */
+    values?: Map<string, StepValues>;
+    /** Where those values came from (tests by default). */
+    valuesSource?: ValuesSource;
 };
 
 const clip = (text: string, max = 60) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
 export function formatPretty(graph: Graph, index: GraphIndex, result: TraceResult, options: PrettyOptions): string[] {
     const paint = (code: string) => (text: string) => (options.color ? `\x1b[${code}m${text}\x1b[0m` : text);
-    const bold = paint("1"), dim = paint("2"), cond = paint("33"), mark = paint("36");
+    const bold = paint("1"), dim = paint("2"), cond = paint("33"), mark = paint("36"), seen = paint("32");
+    /** The values line for a step, when there are values to say. */
+    const valuesOf = (step: string): string | undefined => {
+        const values = options.values?.get(step);
+        if (!values) return undefined;
+        const line = sampleLine(values, 90, options.valuesSource);
+        if (!line) return undefined;
+        if (values.kind !== "recorded") return dim(line);
+        return seen(line) + (values.count > 1 ? dim(` · ${values.count} times`) : "");
+    };
 
     const lines: string[] = [];
     const view = buildView(graph, index, result, options);
@@ -33,23 +48,30 @@ export function formatPretty(graph: Graph, index: GraphIndex, result: TraceResul
 
     lines.push(`${bold(view.start.name)}  ${dim(`${view.startDescribe} · ${view.startPlace}`)}`);
     if (view.definition) lines.push(`  = ${view.definition}`);
+    const startValues = valuesOf("start");
+    if (startValues) lines.push(`  ${startValues}`);
 
     if (view.madeFrom) {
         const { parts } = view.madeFrom;
         lines.push("");
         lines.push(dim(`  ${view.madeFrom.heading}`));
         const width = Math.max(...parts.map((p) => p.name.length));
-        for (const part of parts) {
+        parts.forEach((part, i) => {
             const where = part.at !== undefined ? `  at ${part.at}` : "";
             lines.push(`    ${bold(part.name.padEnd(width))}  ${dim(`${part.describe}  ${part.place}`)}${dim(where)}`);
-            if (view.start.kind === "param") continue;
+            const partValues = valuesOf(`part:${i}`);
+            if (view.start.kind === "param") {
+                if (partValues) lines.push(`${" ".repeat(width + 6)}${partValues}`);
+                return;
+            }
             const items = part.feeders.map((f) => `${f.name} ${dim(f.line)}${f.holds ? ` ${dim("=")} ${clip(f.holds, 50)}` : ""}`);
             if (part.moreFeeders > 0) items.push(dim(`+${part.moreFeeders} more`));
             if (part.feedersInTests > 0) items.push(dim(`+${part.feedersInTests} in tests`));
             const pad = " ".repeat(width + 6);
             if (part.own) lines.push(`${pad}${dim("=")} ${clip(part.own)}`);
             if (items.length > 0) lines.push(`${pad}${dim(part.feedersLabel)} ${items.join(dim(" · "))}`);
-        }
+            if (partValues) lines.push(`${pad}${partValues}`);
+        });
         if (view.madeFrom.more > 0) lines.push(dim(`    +${view.madeFrom.more} more`));
         if (view.madeFrom.inTests > 0) lines.push(dim(`    +${view.madeFrom.inTests} from tests`));
     }
@@ -69,6 +91,8 @@ export function formatPretty(graph: Graph, index: GraphIndex, result: TraceResul
         for (const c of hop.conditions) {
             lines.push(`${childPrefix}${hop.hasChildren ? "│  " : "   "}${cond(`${c.which}only if ${joinConditions(c.when)}`)}`);
         }
+        const hopValues = valuesOf(hop.key);
+        if (hopValues) lines.push(`${childPrefix}${hop.hasChildren ? "│  " : "   "}${hopValues}`);
         hop.children.forEach((c, i) => render(c, childPrefix, i === hop.children.length - 1));
     };
     if (view.hops.length === 0) lines.push(dim("  (it isn't passed on anywhere vena can see)"));
