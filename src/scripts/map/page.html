@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+/* Layout: starts on the left, the chosen start's flow in the middle, the clicked box on the right. */
+:root {
+  --bg: #f4f6f9; --surface: #ffffff; --ink: #17202b; --muted: #5b6676; --line: #d5dbe4;
+  --accent: #2f5bea; --accent-soft: #e8eeff; --out: #a8600c; --out-soft: #fbf0e1;
+  --chip: #eef2fb; --code-bg: #f0f2f6; --hl: #fff1bd;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) { :root {
+  --bg: #0f1319; --surface: #171c25; --ink: #e4e9f0; --muted: #98a3b3; --line: #2b3340;
+  --accent: #82a0ff; --accent-soft: #1c2645; --out: #e3a24f; --out-soft: #2e2416;
+  --chip: #1b2232; --code-bg: #12161d; --hl: #3b3417; color-scheme: dark; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); font-size: 14.5px; line-height: 1.5; }
+code, .mono { font-family: var(--mono); }
+header { padding: 18px 20px 10px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; }
+h1 { margin: 0; font-size: 20px; font-weight: 600; }
+header .meta { color: var(--muted); font-size: 13px; }
+.legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12.5px; color: var(--muted); margin-left: auto; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 11px; height: 11px; border-radius: 3px; border: 2px solid; display: inline-block; }
+.sw.start { border-color: var(--ink); } .sw.code { border-color: var(--accent); } .sw.out { border-color: var(--out); background: var(--out-soft); }
+
+.layout { display: grid; grid-template-columns: 250px minmax(0, 1fr) minmax(0, 460px); gap: 14px; padding: 0 20px 24px; align-items: start; }
+.pane { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+.starts { padding: 12px; position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+.starts h2 { margin: 0 4px; font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 500; }
+.starts .group { display: flex; flex-direction: column; gap: 4px; }
+.starts button { font: inherit; text-align: left; cursor: pointer; background: none; color: var(--ink); border: 1px solid transparent; border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; }
+.starts button:hover { background: var(--chip); }
+.starts button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.starts button b { font-family: var(--mono); font-weight: 500; font-size: 13px; overflow-wrap: anywhere; }
+.starts button small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+
+.canvas { padding: 18px; }
+.flow { display: flex; flex-direction: column; }
+.item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr); column-gap: 12px; align-items: start; }
+.item > .exits { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; }
+.node { font: inherit; color: inherit; text-align: left; cursor: pointer; width: 100%; background: var(--surface);
+  border: 2px solid var(--accent); border-radius: 10px; padding: 8px 11px; display: flex; flex-direction: column; gap: 1px; }
+.node.start { border-color: var(--ink); }
+.node .kind { font-size: 10.5px; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+.node .name { font-family: var(--mono); font-weight: 500; font-size: 14px; overflow-wrap: anywhere; }
+.node .desc { font-size: 12.5px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.node .where { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.node.selected { outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 5px var(--accent-soft); }
+.node:focus-visible, button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.exit { border: 2px solid var(--out); background: var(--out-soft); border-radius: 9px; padding: 5px 9px; font-size: 12.5px; cursor: pointer; text-align: left; font: inherit; color: inherit; width: 100%; }
+.exit b { font-family: var(--mono); font-weight: 500; font-size: 13px; }
+.exit span { display: block; font-family: var(--mono); font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+.exit .arrowhead { color: var(--out); margin-right: 4px; }
+
+.edge { display: flex; gap: 10px; align-items: stretch; min-height: 34px; padding-left: 22px; }
+.stem { width: 2px; background: var(--muted); position: relative; flex: none; margin-bottom: 8px; }
+.stem::after { content: ""; position: absolute; left: -5px; bottom: -8px; border: 6px solid transparent; border-top: 8px solid var(--muted); border-bottom: 0; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px 6px; align-content: center; padding-block: 5px 9px; min-width: 0; }
+.chip { font-size: 12px; background: var(--chip); border-radius: 6px; padding: 1px 7px; min-width: 0; overflow-wrap: anywhere; }
+.chip .cap { color: var(--muted); }
+.chip code { font-size: 12px; }
+.chip.when { background: var(--hl); }
+
+.children { margin: 4px 0 4px 22px; padding-left: 14px; border-left: 2px solid var(--line); display: flex; flex-direction: column; }
+.toggle { font: inherit; font-size: 12.5px; color: var(--accent); background: none; border: 0; cursor: pointer; padding: 3px 0; text-align: left; }
+.helpers { font-size: 12.5px; color: var(--muted); padding: 6px 0 4px 22px; }
+.helpers button { font: inherit; color: var(--accent); background: none; border: 0; cursor: pointer; padding: 0; }
+.again { font-size: 12px; color: var(--muted); }
+
+.panel { padding: 18px; position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+.panel h2 { margin: 0; font-family: var(--mono); font-weight: 500; font-size: 18px; overflow-wrap: anywhere; }
+.panel h3 { margin: 6px 0 0; font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); font-weight: 500; }
+.panel p { margin: 0; }
+.p-kind { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.p-kind a { color: var(--accent); font-family: var(--mono); }
+.p-kind select { font: inherit; font-size: 12px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 5px; }
+.io { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; align-items: baseline; margin: 0; }
+.io dt { font-size: 13px; color: var(--muted); }
+.io dd { margin: 0; font-family: var(--mono); font-size: 12.5px; background: var(--chip); padding: 3px 8px; border-radius: 6px; overflow-wrap: anywhere; }
+.list { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.list li { font-size: 13px; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+.list li button { font: inherit; font-family: var(--mono); font-size: 13px; color: var(--accent); background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+.list .ln { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.list code { font-size: 12.5px; overflow-wrap: anywhere; }
+.cmd { display: flex; gap: 6px; align-items: center; background: var(--code-bg); border-radius: 7px; padding: 6px 8px; }
+.cmd code { font-size: 12px; overflow-wrap: anywhere; flex: 1; }
+.cmd button { font: inherit; font-size: 12px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 5px; cursor: pointer; padding: 2px 8px; }
+.hint { font-size: 13px; color: var(--muted); }
+pre.code { margin: 0; background: var(--code-bg); border-radius: 8px; padding: 8px 0; overflow-x: auto; font-family: var(--mono); font-size: 12px; line-height: 1.6; }
+pre.code .l { display: block; padding: 0 10px; white-space: pre; }
+pre.code .l.h { background: var(--hl); }
+pre.code .n { display: inline-block; min-width: 3ch; color: var(--muted); margin-right: 10px; text-align: right; user-select: none; }
+
+@media (max-width: 1150px) {
+  .layout { grid-template-columns: 220px minmax(0, 1fr); }
+  .panel { grid-column: 1 / -1; position: static; max-height: none; }
+}
+@media (max-width: 700px) {
+  header { padding-inline: 16px; }
+  .layout { grid-template-columns: minmax(0, 1fr); padding-inline: 16px; }
+  .starts { position: static; max-height: 260px; }
+  .item { grid-template-columns: minmax(0, 1fr); }
+  .item > .exits { padding-left: 22px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <span class="meta" id="meta"></span>
+  <div class="legend">
+    <span><i class="sw start"></i>Where it starts</span>
+    <span><i class="sw code"></i>Your code</span>
+    <span><i class="sw out"></i>Where data leaves your code</span>
+  </div>
+</header>
+<div class="layout">
+  <nav class="pane starts" id="starts" aria-label="Where things start"></nav>
+  <main class="pane canvas"><div class="flow" id="flow"></div></main>
+  <aside class="pane panel" id="panel" aria-live="polite"></aside>
+</div>
+<script>
+const MAP = /*__MAP__*/null;
+const B = MAP.boxes;
+
+let startIndex = 0, selected = null;
+const open = new Set();
+const helpersShown = new Set();
+let editor = "vscode";
+try { editor = localStorage.getItem("vena-editor") || "vscode"; } catch {}
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const editorUrl = (file, line) => `${editor}://file/${encodeURI(MAP.root + "/" + file)}:${line}`;
+
+/** What a box does: calls to your other functions (once each, in order) and
+ *  where it sends data out, grouped by destination. */
+function partsOf(id) {
+  const b = B[id];
+  const calls = [], seen = new Map();
+  const exits = new Map(), helpers = new Set();
+  for (const s of b.steps) {
+    if (s.type === "call") {
+      if (seen.has(s.to)) { seen.get(s.to).times++; continue; }
+      const c = { ...s, times: 1 }; seen.set(s.to, c); calls.push(c);
+    } else if (s.helper) helpers.add(s.to);
+    else {
+      const e = exits.get(s.to) ?? exits.set(s.to, { to: s.to, calls: [], lines: [] }).get(s.to);
+      if (!e.calls.includes(s.call)) e.calls.push(s.call);
+      e.lines.push(s.line);
+    }
+  }
+  return { calls, exits: [...exits.values()], helpers: [...helpers] };
+}
+/** Small and self-contained: works something out and hands it back. Folded
+ *  away under "small helpers" so the main steps stand out. */
+function isSmall(id) {
+  return !B[id].steps.some((s) => s.type === "call" || !s.helper);
+}
+
+function exitHtml(e) {
+  return `<button class="exit" data-exit="${esc(e.to)}"><b><span class="arrowhead" style="display:inline">→</span>${esc(e.to)}</b><span>${esc(e.calls.slice(0, 3).join(", "))}${e.calls.length > 3 ? ` +${e.calls.length - 3}` : ""}</span></button>`;
+}
+function nodeHtml(id, kind, label) {
+  const b = B[id];
+  return `<button class="node ${kind} ${id === selected ? "selected" : ""}" data-node="${esc(id)}">
+    <span class="kind">${label}</span>
+    <span class="name">${esc(b.kind === "file" ? b.file : b.name)}</span>
+    ${b.doc ? `<span class="desc">${esc(b.doc)}</span>` : ""}
+    <span class="where">${esc(b.file)}:${b.line}</span>
+  </button>`;
+}
+function edgeHtml(call) {
+  const chips = [];
+  if (call.when) chips.push(`<span class="chip when">${call.when.kind === "loop" ? "for" : call.when.kind === "catch" ? "on" : call.when.kind === "else" ? "unless" : "only if"} <code>${esc(call.when.text)}</code></span>`);
+  if (call.args && call.args !== "()") chips.push(`<span class="chip"><span class="cap">passes </span><code>${esc(call.args)}</code></span>`);
+  if (call.gets) chips.push(`<span class="chip"><span class="cap">gets back </span><code>${esc(call.gets)}</code></span>`);
+  if (call.times > 1) chips.push(`<span class="chip"><span class="cap">${call.times} places</span></span>`);
+  return `<div class="edge"><span class="stem"></span><div class="chips">${chips.join("")}</div></div>`;
+}
+
+/** One box, the arrow into it, where it sends data, and (when opened) what it calls. */
+function itemHtml(call, path) {
+  const id = call.to;
+  const key = path + ">" + id;
+  const { calls, exits } = partsOf(id);
+  const loop = path.split(">").includes(id);
+  let html = edgeHtml(call) + `<div class="item">${nodeHtml(id, "code", "Your code")}<div class="exits">${exits.map(exitHtml).join("")}</div></div>`;
+  if (loop) return html + `<div class="helpers again">calls itself again from here</div>`;
+  if (calls.length) {
+    const isOpen = open.has(key);
+    html += `<button class="toggle" data-open="${esc(key)}" style="padding-left:22px">${isOpen ? "▾ hide" : "▸ open"} what it does (${calls.length} ${calls.length === 1 ? "step" : "steps"})</button>`;
+    if (isOpen) html += `<div class="children">${stepsHtml(calls, key)}</div>`;
+  }
+  return html;
+}
+function stepsHtml(calls, path) {
+  const main = calls.filter((c) => !isSmall(c.to));
+  const small = calls.filter((c) => isSmall(c.to));
+  let html = main.map((c) => itemHtml(c, path)).join("");
+  if (small.length) {
+    if (helpersShown.has(path)) html += small.map((c) => itemHtml(c, path)).join("");
+    else html += `<div class="helpers">+ ${small.length} small ${small.length === 1 ? "helper" : "helpers"} (${small.slice(0, 4).map((c) => esc(B[c.to].name)).join(", ")}${small.length > 4 ? ", …" : ""}) <button data-helpers="${esc(path)}">show</button></div>`;
+  }
+  return html;
+}
+
+function renderStarts() {
+  const groups = { run: [], handed: [] };
+  MAP.starts.forEach((s, i) => groups[s.kind].push([s, i]));
+  const btn = ([s, i]) => {
+    const b = B[s.box];
+    const title = s.kind === "run" ? b.file : s.how;
+    const sub = s.kind === "run" ? s.how.replace(/^runs as /, "") : `${b.name.startsWith("on ") ? "" : b.name + " · "}${b.file}:${b.line}`;
+    return `<button data-start="${i}" aria-pressed="${i === startIndex}"><b>${esc(title)}</b><small>${esc(sub)}</small></button>`;
+  };
+  document.getElementById("starts").innerHTML =
+    (groups.run.length ? `<div class="group"><h2>Runs on its own</h2>${groups.run.map(btn).join("")}</div>` : "") +
+    (groups.handed.length ? `<div class="group"><h2>Started by outside code</h2>${groups.handed.map(btn).join("")}</div>` : "");
+}
+
+function renderFlow() {
+  const s = MAP.starts[startIndex];
+  if (!s) { document.getElementById("flow").innerHTML = `<p class="hint">No starts found in this project.</p>`; return; }
+  const root = s.box;
+  const { calls, exits } = partsOf(root);
+  const b = B[root];
+  const label = s.kind === "run" ? "Starts here · " + esc(s.how) : "Started by " + esc(s.how);
+  let html = `<div class="item">${nodeHtml(root, "start", label)}<div class="exits">${exits.map(exitHtml).join("")}</div></div>`;
+  html += calls.length ? stepsHtml(calls, root) : `<p class="hint" style="padding-left:22px">Doesn't call any other function of yours.</p>`;
+  document.getElementById("flow").innerHTML = html;
+}
+
+function renderPanel() {
+  const id = selected ?? MAP.starts[startIndex]?.box;
+  if (!id) return;
+  const b = B[id];
+  const { calls, exits, helpers } = partsOf(id);
+  const editors = ["vscode", "cursor", "windsurf"].map((e) => `<option ${e === editor ? "selected" : ""}>${e}</option>`).join("");
+  let html = `<div class="p-kind"><span>${b.kind === "file" ? "A file's own code" : "Your code"}</span>
+      <a href="${editorUrl(b.file, b.line)}">${esc(b.file)}:${b.line}</a>
+      <label>open in <select id="editor">${editors}</select></label></div>
+    <h2>${esc(b.kind === "file" ? b.file : b.name)}</h2>
+    ${b.doc ? `<p>${esc(b.doc)}</p>` : ""}`;
+  if (b.params.length || b.returns) {
+    html += `<dl class="io">${b.params.length ? `<dt>Takes</dt><dd>${esc(b.params.join(", "))}</dd>` : ""}${b.returns ? `<dt>Gives back</dt><dd>${esc(b.returns)}</dd>` : ""}</dl>`;
+  }
+  if (b.calledBy.length) {
+    html += `<h3>Called from</h3><ul class="list">${b.calledBy.map((c) => `<li><button data-node="${esc(c)}">${esc(B[c].kind === "file" ? B[c].file : B[c].name)}</button><span class="ln">${esc(B[c].file)}</span></li>`).join("")}</ul>`;
+  }
+  if (calls.length) {
+    html += `<h3>Calls, in order</h3><ul class="list">${calls.map((c) => `<li><button data-node="${esc(c.to)}">${esc(B[c.to].name)}</button><span class="ln">line ${c.line}</span>${c.when ? `<span class="ln">(${esc(c.when.kind === "loop" ? "for " : c.when.kind === "catch" ? "on " : c.when.kind === "else" ? "unless " : "if ")}${esc(c.when.text)})</span>` : ""}</li>`).join("")}</ul>`;
+  }
+  const outs = b.steps.filter((s) => s.type === "exit" && !s.helper);
+  if (outs.length) {
+    html += `<h3>Where data leaves</h3><ul class="list">${outs.slice(0, 40).map((s) => `<li><b class="mono" style="color:var(--out);font-weight:500">${esc(s.to)}</b><code>${esc(s.call)}${esc(s.args)}</code><span class="ln">line ${s.line}</span></li>`).join("")}${outs.length > 40 ? `<li class="ln">+ ${outs.length - 40} more</li>` : ""}</ul>`;
+  }
+  if (helpers.length) html += `<p class="hint">Also uses ${esc(helpers.join(", "))} for small things (paths, timing, checks).</p>`;
+  if (b.kind === "function") {
+    const cmd = `vena-trace ${b.file}:${b.line}:${b.params[0] && /^\w+$/.test(b.params[0]) ? b.params[0] : b.name}`;
+    html += `<h3>Zoom in on a value</h3><div class="cmd"><code>${esc(cmd)} --open</code><button data-copy="${esc(cmd + " --open")}">Copy</button></div>
+      <p class="hint">Follows one value through this function, line by line.</p>`;
+  }
+  const code = MAP.code[id];
+  if (code) {
+    html += `<h3>The code</h3><pre class="code">${code.lines.map((l, i) => `<span class="l"><span class="n">${code.from + i}</span>${esc(l) || " "}</span>`).join("")}${code.cut ? `<span class="l"><span class="n"></span>… ${code.cut} more lines</span>` : ""}</pre>`;
+  }
+  document.getElementById("panel").innerHTML = html;
+}
+
+function render() { renderStarts(); renderFlow(); renderPanel(); }
+
+document.addEventListener("click", (ev) => {
+  const t = ev.target.closest("[data-start],[data-node],[data-open],[data-helpers],[data-copy],[data-exit]");
+  if (!t) return;
+  if (t.dataset.start !== undefined) { startIndex = Number(t.dataset.start); selected = null; render(); return; }
+  if (t.dataset.node !== undefined) { selected = t.dataset.node; renderFlow(); renderPanel(); if (window.innerWidth <= 1150 && t.closest("#flow")) document.getElementById("panel").scrollIntoView({ behavior: "smooth", block: "start" }); return; }
+  if (t.dataset.open !== undefined) { const k = t.dataset.open; open.has(k) ? open.delete(k) : open.add(k); renderFlow(); return; }
+  if (t.dataset.helpers !== undefined) { helpersShown.add(t.dataset.helpers); renderFlow(); return; }
+  if (t.dataset.exit !== undefined) { const node = t.closest(".item")?.querySelector("[data-node]"); if (node) { selected = node.dataset.node; renderFlow(); renderPanel(); } return; }
+  if (t.dataset.copy !== undefined) { navigator.clipboard?.writeText(t.dataset.copy).then(() => { t.textContent = "Copied"; }, () => {}); }
+});
+document.addEventListener("change", (ev) => {
+  if (ev.target.id === "editor") { editor = ev.target.value; try { localStorage.setItem("vena-editor", editor); } catch {} renderPanel(); }
+});
+
+document.getElementById("title").textContent = MAP.project;
+document.getElementById("meta").textContent = `${MAP.starts.length} starts · ${Object.keys(B).length} functions · ${MAP.files} files`;
+render();
+</script>
+</body>
+</html>
