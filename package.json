@@ -5,7 +5,8 @@
   "private": true,
   "bin": {
     "vena": "./src/scripts/flow.ts",
-    "vena-trace": "./src/scripts/query/cli.ts"
+    "vena-trace": "./src/scripts/query/cli.ts",
+    "vena-map": "./src/scripts/map/cli.ts"
   },
   "scripts": {
     "test": "bun test ./src/tests"
