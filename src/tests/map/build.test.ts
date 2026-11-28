@@ -61,12 +61,44 @@ describe("a backend", () => {
         expect(map.starts.some((s) => map.boxes[s.box]!.name === "checkLogin" && s.how === `app.get("/users/:id")`)).toBe(true);
     });
     test("data leaves through packages that aren't even installed", () => {
-        expect(exitsOf(map, "server.js")).toEqual(["express:express", "express:app.get", "express:app.listen"]);
+        // Registering a route is how something starts, not data leaving.
+        expect(exitsOf(map, "server.js")).toEqual(["express:express", "express:app.listen"]);
         // `db` is made in db.js by `new pg.Pool()`, so querying it goes to pg.
         expect(exitsOf(map, "loadUser")).toEqual(["pg:db.query"]);
     });
     test("doc comments become the description", () => {
         expect(box(map, "loadUser").doc).toBe("Get one user from the database.");
+    });
+});
+
+describe("a backend set up the usual ways", () => {
+    const map = buildMap(project({
+        "src/main.ts": [
+            `import express, { Request, Response } from "express";`,
+            `import auth from "./auth";`,
+            `import { getArticles } from "./articles";`,
+            `const router = express.Router();`,
+            `router.get("/articles", auth.optional, async (req: Request, res: Response) => {`,
+            `  res.json(await getArticles(req.query));`,
+            `});`,
+            `express().use(router).listen(3000);`,
+        ].join("\n"),
+        "src/auth.ts": `import { expressjwt as jwt } from "express-jwt";\nexport default { optional: jwt({ credentialsRequired: false }) };\n`,
+        "src/prisma.ts": `import { PrismaClient } from "@prisma/client";\ndeclare const global: { prisma?: PrismaClient };\nconst prisma = global.prisma || new PrismaClient();\nexport default prisma;\n`,
+        "src/articles.ts": `import prisma from "./prisma";\nexport async function getArticles(query: any) {\n  const articles = await prisma.article.findMany({ where: query });\n  return articles.map((a: any) => a.title).join(", ");\n}\n`,
+        "jest.config.ts": `import { readFileSync } from "fs";\nexport default JSON.parse(readFileSync("x", "utf8"));\n`,
+        "e2e/setup.ts": `console.log("starting");\n`,
+    }));
+    const route = map.starts.find((s) => s.how === `router.get("/articles")`)!;
+    test("middleware handed in ahead of the handler runs first", () => {
+        expect(route.before).toEqual([{ name: "auth.optional", to: "express-jwt" }]);
+    });
+    test("a typed parameter belongs to its package; a client made behind || too", () => {
+        expect(exitsOf(map, map.boxes[route.box]!.name)).toEqual(["express:res.json"]);
+        expect(exitsOf(map, "getArticles")).toEqual(["@prisma/client:prisma.article.findMany"]);
+    });
+    test("config files and end-to-end tests aren't starts", () => {
+        expect(map.starts.filter((s) => s.kind === "run").map((s) => s.how)).toEqual(["runs src/main.ts"]);
     });
 });
 
@@ -104,6 +136,42 @@ describe("a browser page", () => {
         expect(map.starts.find((s) => s.kind === "handed")).toMatchObject({ how: `document.querySelector().addEventListener("click")` });
         expect(callsOf(map, "onClick")).toEqual(["save"]);
         expect(exitsOf(map, "save")).toEqual(["localStorage:localStorage.setItem"]);
+    });
+});
+
+describe("a browser extension, without Chrome's types installed", () => {
+    const map = buildMap(project({
+        "src/background.ts": [
+            `async function remember(tabId: number, url: string) {`,
+            `  await chrome.storage.local.set({ [tabId]: url });`,
+            `  await fetch("https://example.com/seen", { method: "POST", body: url });`,
+            `}`,
+            `chrome.tabs.onUpdated.addListener((tabId: number, info: { url?: string }) => {`,
+            `  if (info.url) remember(tabId, info.url);`,
+            `});`,
+        ].join("\n"),
+        "src/popup.ts": [
+            `function show(items: string[]) {`,
+            `  const list = document.querySelector("ul")!;`,
+            `  for (const item of items) list.appendChild(Object.assign(document.createElement("li"), { textContent: item }));`,
+            `}`,
+            `document.getElementById("go")!.addEventListener("click", async () => {`,
+            `  const { seen } = await chrome.storage.local.get("seen");`,
+            `  show(seen);`,
+            `});`,
+        ].join("\n"),
+        "tsconfig.json": `{ "compilerOptions": { "lib": ["dom", "esnext"] } }`,
+    }));
+    test("Chrome's events start things, named by the event", () => {
+        const hows = map.starts.filter((s) => s.kind === "handed").map((s) => s.how).sort();
+        expect(hows).toEqual([`chrome.tabs.onUpdated`, `document.getElementById().addEventListener("click")`]);
+    });
+    test("storage and the network are where data leaves; registering a listener isn't", () => {
+        expect(exitsOf(map, "remember")).toEqual(["chrome:chrome.storage.local.set", "fetch:fetch"]);
+        expect(exitsOf(map, "src/background.ts")).toEqual([]);
+    });
+    test("changing the page leaves to the page; looking at it doesn't", () => {
+        expect(exitsOf(map, "show")).toEqual(["the page:list.appendChild", "the page:document.createElement"]);
     });
 });
 

@@ -216,7 +216,7 @@ function renderStarts() {
   const btn = ([s, i]) => {
     const b = B[s.box];
     const title = s.kind === "run" ? b.file : s.how;
-    const sub = s.kind === "run" ? s.how.replace(/^runs as /, "") : `${b.name.startsWith("on ") ? "" : b.name + " · "}${b.file}:${b.line}`;
+    const sub = s.kind === "run" ? s.how.replace(/^runs as /, "") : `${s.before ? s.before.map((p) => p.name).join(", ") + " first · " : ""}${b.name.startsWith("on ") ? "" : b.name + " · "}${b.file}:${b.line}`;
     return `<button data-start="${i}" aria-pressed="${i === startIndex}"><b>${esc(title)}</b><small>${esc(sub)}</small></button>`;
   };
   document.getElementById("starts").innerHTML =
@@ -231,7 +231,15 @@ function renderFlow() {
   const { calls, exits } = partsOf(root);
   const b = B[root];
   const label = s.kind === "run" ? "Starts here · " + esc(s.how) : "Started by " + esc(s.how);
-  let html = `<div class="item">${nodeHtml(root, "start", label)}<div class="exits">${exits.map(exitHtml).join("")}</div></div>`;
+  let html = "";
+  // Handed over in the same call, ahead of it: runs first (`auth.required`, `checkLogin`).
+  for (const pre of s.before ?? []) {
+    html += pre.box
+      ? `<div class="item">${nodeHtml(pre.box, "code", "Runs first")}<div class="exits"></div></div>`
+      : `<div class="item"><div class="exit" style="cursor:default"><b>${esc(pre.name)}</b><span>runs first${pre.to ? ` · from ${esc(pre.to)}` : ""}</span></div><div class="exits"></div></div>`;
+    html += `<div class="edge"><span class="stem"></span><div class="chips"><span class="chip"><span class="cap">then</span></span></div></div>`;
+  }
+  html += `<div class="item">${nodeHtml(root, "start", label)}<div class="exits">${exits.map(exitHtml).join("")}</div></div>`;
   html += calls.length ? stepsHtml(calls, root) : `<p class="hint" style="padding-left:22px">Doesn't call any other function of yours.</p>`;
   document.getElementById("flow").innerHTML = html;
 }
