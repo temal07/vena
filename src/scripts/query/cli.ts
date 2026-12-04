@@ -8,7 +8,7 @@ import {
     DEFAULT_DEPTH, DEFAULT_MAX, indexGraph,
     type Direction, type Graph, type GraphNode, type TraceResult,
 } from "./graph";
-import { nearestNamed, resolveLine, resolveTarget, where } from "./address";
+import { addressProblem, matchList, nearestNamed, resolveLine, resolveTarget, where } from "./address";
 import { traverse } from "./traverse";
 import { formatTrace } from "./plain";
 import { buildView } from "./view";
@@ -21,11 +21,11 @@ const USAGE =
     "\n" +
     "Usage: vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]\n" +
     "                  [--plain | --pretty] [--tests] [--open | --html FILE] [--values]\n" +
-    "  <target>      what to trace: file:line (`compose.ts:38`), file:name\n" +
-    "                (`compose.ts:res`), file:line:name (`compose.ts:38:res`), or\n" +
-    "                a bare name (`res`). Ambiguous input lists the matches with\n" +
-    "                addresses you can paste back. A line that declares nothing\n" +
-    "                traces the flow through that line.\n" +
+    "  <target>      what to trace, always with its file: file:line:name\n" +
+    "                (`compose.ts:38:res`), file:name (`compose.ts:res`) or\n" +
+    "                file:line (`compose.ts:38`). Ambiguous input lists the matches\n" +
+    "                with addresses you can paste back. A line that declares\n" +
+    "                nothing traces the flow through that line.\n" +
     "  [graph.json]  graph to read (default: ./graph.json, written by `vena`)\n" +
     "  --back        where did this value come from? (default: where does it go?)\n" +
     "  --strict      proven edges only — drop flow assumed through unresolved calls\n" +
@@ -183,6 +183,12 @@ async function main(): Promise<void> {
         process.exit(1);
     }
 
+    const problem = addressProblem(target);
+    if (problem) {
+        console.error(`vena-trace: ${problem}`);
+        process.exit(1);
+    }
+
     const file = Bun.file(graphPath);
     if (!(await file.exists())) {
         console.error(`vena-trace: no graph at ${graphPath} — run \`vena\` first`);
@@ -337,7 +343,7 @@ async function main(): Promise<void> {
         // message hands back addresses that can be pasted straight into a rerun.
         console.log(`vena-trace: ${starts.length} declarations match ${target}; tracing the first.`);
         console.log(`vena-trace: re-run with one of these to pick another:`);
-        for (const start of starts) console.log(`  ${where(graph, start)}:${start.name} [${start.kind}]`);
+        for (const line of matchList(graph, starts)) console.log(line);
         console.log("");
     }
 

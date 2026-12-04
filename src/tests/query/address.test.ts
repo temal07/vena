@@ -3,7 +3,7 @@
  * a line that declares nothing (the flow through it instead).
  */
 import { expect, test } from 'bun:test';
-import { nearestNamed, resolveLine, resolveTarget, where } from '../../scripts/query';
+import { addressProblem, matchList, MATCH_LIST_LIMIT, nearestNamed, resolveLine, resolveTarget, where, type Graph, type GraphNode } from '../../scripts/query';
 import { GRAPH, graphOf } from './helpers';
 
 /* ---------------------------------------------------------- resolveTarget */
@@ -116,4 +116,27 @@ test("resolveLine: an address that isn't file:line, or a line that reads nothing
     expect(resolveLine(graph, "a")).toBeUndefined();
     expect(resolveLine(graph, "a.ts:2")).toBeUndefined();
     await done();
+});
+
+/* ------------------------------------------------ addresses name a file */
+
+test("addressProblem: a bare name is refused, any address with a file is not", () => {
+    expect(addressProblem("res")).toContain("names no file");
+    expect(addressProblem("a.ts:res")).toBeUndefined();
+    expect(addressProblem("a.ts:3")).toBeUndefined();
+    expect(addressProblem("src/a.ts:3:res")).toBeUndefined();
+});
+
+test("matchList: lists up to the limit, then says how many more", () => {
+    const many: Graph = {
+        root: "/p",
+        nodes: Array.from({ length: 25 }, (_, i) =>
+            ({ id: `/p/t.ts:${i}`, name: "res", kind: "variable", file: "/p/t.ts", line: i + 1, start: i }) as GraphNode),
+        edges: [],
+    };
+    const lines = matchList(many, resolveTarget(many, "t.ts:res"));
+    expect(lines).toHaveLength(MATCH_LIST_LIMIT + 1);
+    expect(lines[0]).toBe("  t.ts:1:res [variable]");
+    expect(lines.at(-1)).toContain("and 5 more");
+    expect(matchList(many, resolveTarget(many, "t.ts:res").slice(0, 3))).toHaveLength(3);
 });

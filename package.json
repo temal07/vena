@@ -6,7 +6,8 @@
   "bin": {
     "vena": "./src/scripts/flow.ts",
     "vena-trace": "./src/scripts/query/cli.ts",
-    "vena-map": "./src/scripts/map/cli.ts"
+    "vena-map": "./src/scripts/map/cli.ts",
+    "vena-mcp": "./src/scripts/mcp/server.ts"
   },
   "scripts": {
     "test": "bun test ./src/tests"
@@ -18,7 +19,9 @@
     "typescript": "^5"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
     "@typescript-eslint/typescript-estree": "^8.61.0",
-    "acorn": "^8.16.0"
+    "acorn": "^8.16.0",
+    "zod": "^4.6.7"
   }
 }
