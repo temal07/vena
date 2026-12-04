@@ -60,6 +60,34 @@ export function resolveTarget(graph: Graph, address: string): GraphNode[] {
     return graph.nodes.filter((node) => node.name === rest && fileMatches(graph, node, filePart));
 }
 
+/**
+ * Why an address can't be traced as given, or undefined when it can. Every
+ * address must name a file: a bare name is a word, not a piece of data
+ * (`user` is 2,557 declarations on Outline). `resolveTarget` itself still
+ * accepts bare names, for code and tests that look nodes up by name.
+ */
+export function addressProblem(address: string): string | undefined {
+    if (address.includes(":")) return undefined;
+    return `\`${address}\` names no file. Say which data you mean: file:line:name ` +
+        `(e.g. src/user.ts:42:email), file:name (src/user.ts:email) or file:line (src/user.ts:42).`;
+}
+
+/** How many matches an ambiguous address lists before it stops. */
+export const MATCH_LIST_LIMIT = 20;
+
+/**
+ * The declarations an ambiguous address matched, one pasteable address per
+ * line. Capped: a test file can declare the same `res` hundreds of times
+ * (395 in one Outline file), and the full list helps nobody.
+ */
+export function matchList(graph: Graph, matches: GraphNode[], limit = MATCH_LIST_LIMIT): string[] {
+    const lines = matches.slice(0, limit).map((node) => `  ${where(graph, node)}:${node.name} [${node.kind}]`);
+    if (matches.length > limit) {
+        lines.push(`  …and ${matches.length - limit} more. Add the line number (file:line:name) to pick one.`);
+    }
+    return lines;
+}
+
 /** `file:line:name`, split — or undefined for any other form. */
 function lineAndName(address: string): { file: string; line: number; name: string } | undefined {
     const match = address.match(/^(.+):(\d+):([^:/]+)$/);
