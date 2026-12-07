@@ -88,6 +88,8 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
     if (returnsType && (node.body?.type === "ArrowFunctionExpression" || node.body?.type === "FunctionExpression")) {
         state.functionTypeOf.set(node.body, returnsType);
     }
+    // An inline function's parameters, for `xs.map((x) => …)` (see visitCall).
+    if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression") state.callbackSlots.set(node, slots);
     // if there is a funcBinding, set it to the filled paramDeclarations list.
     if (funcBinding) {
         funcBinding.params = paramDeclarations;
@@ -153,6 +155,30 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
         }
       ]
 */
+/**
+ * Methods that call their callback with each item of the receiver, and which
+ * of the callback's parameters gets the item: `reduce((sum, item) => …)` puts
+ * it second, `sort((a, b) => …)` in both.
+ */
+const ITEM_PARAMS: Record<string, number[]> = {
+    map: [0], flatMap: [0], filter: [0], forEach: [0], find: [0], findIndex: [0], findLast: [0],
+    findLastIndex: [0], some: [0], every: [0], reduce: [1], reduceRight: [1], sort: [0, 1], toSorted: [0, 1],
+};
+
+/** The callback parameters a call like `xs.map((x) => …)` puts xs's items in.
+ *  Empty unless the callback is written inline, so its parameters are known. */
+function itemTargets(node: TSESTree.CallExpression | TSESTree.NewExpression, calleeName: string | undefined): Binding[] {
+    if (node.type !== "CallExpression" || calleeName === undefined || !Object.hasOwn(ITEM_PARAMS, calleeName)) return [];
+    const callback = node.arguments[0];
+    if (!callback || (callback.type !== "ArrowFunctionExpression" && callback.type !== "FunctionExpression")) return [];
+    const slots = state.callbackSlots.get(callback);
+    if (!slots) return [];
+    return ITEM_PARAMS[calleeName]!.flatMap((index) => {
+        const slot = slots[index];
+        return slot && !slot.rest ? slot.names : [];
+    });
+}
+
 /** Returns true when the walk should not go on into this node's children. */
 export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression, results: Results, stack: Scope[]): boolean {
     let calleeName: string | undefined;
@@ -271,8 +297,15 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
         // For member expressions (e.g., obj.method()), both the object ('obj') and the property ('method') could reference identifiers or expressions that should be walked.
         // For other callee types (e.g., identifier, function expression), just walk the callee itself.
         if (node.callee.type === "MemberExpression") {
-            // Walk the object part of the member expression (e.g., 'obj' in 'obj.method')
-            walkVariables(node.callee.object, results, stack);
+            // Walk the object part of the member expression (e.g., 'obj' in 'obj.method').
+            // For `xs.map((x) => …)`, its items also land in the callback's `x`.
+            const items = itemTargets(node, calleeName);
+            if (items.length > 0) state.itemCalls.push({ call: node, targets: items });
+            try {
+                walkVariables(node.callee.object, results, stack);
+            } finally {
+                if (items.length > 0) state.itemCalls.pop();
+            }
             // The method name is a use too, but of whatever *method* the call
             // resolves to — not of anything in scope that shares the name,
             // which is how `Bun.file()` used to record a use of a local

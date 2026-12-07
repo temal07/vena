@@ -232,3 +232,17 @@ export function conditionsOf(source: string): string[] {
     }
     return output.sort();
 }
+
+/** How each use is used, as `name@line: .a .b() → role detail`, in source order. */
+export function howOf(source: string): string[] {
+    const ast = parse(source, { loc: true, range: true, jsx: true });
+    const results = collectVariables(ast as any, "/test.tsx");
+    const uses = results.declarations.flatMap((decl) => decl.uses.map((use) => ({ decl, use })));
+    uses.sort((a, b) => a.use.start - b.use.start);
+    return uses.map(({ decl, use }) => {
+        const how = use.how;
+        if (!how) return `${decl.name}@${use.line}: -`;
+        const chain = how.chain ? `${how.chain.join(" ")} → ` : "";
+        return `${decl.name}@${use.line}: ${chain}${how.role}${how.detail ? ` ${how.detail}` : ""}`;
+    });
+}

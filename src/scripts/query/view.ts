@@ -223,7 +223,8 @@ export function buildView(graph: Graph, index: GraphIndex, result: TraceResult, 
                     node,
                     name: sourceName(edge, node),
                     describe: describe(node),
-                    place: node.file === start.file ? `:${node.line}` : `${rel(node.file)}:${node.line}`,
+                    place: node.kind === "global" ? "global"
+                        : node.file === start.file ? `:${node.line}` : `${rel(node.file)}:${node.line}`,
                     at: start.kind === "param" && at ? `${at.file === start.file ? "" : rel(at.file)}:${at.line}` : undefined,
                     feedersLabel: node.kind === "param" ? "passed in as" : "from",
                     feeders: [],
@@ -312,7 +313,7 @@ export function buildView(graph: Graph, index: GraphIndex, result: TraceResult, 
     const describeHop = (t: Tree, parentFile: string): Pick<Hop, "lead" | "name" | "where" | "detail" | "returned" | "line" | "returnLines"> => {
         const { node, via } = t.step;
         const fileTag = node.file === parentFile ? "" : `${rel(node.file)}`;
-        const at = (line: number) => `${fileTag}:${line}`;
+        const at = (line: number) => (node.kind === "global" ? "global" : `${fileTag}:${line}`);
         if (via?.returned) {
             const lineList = (via.returned.at ?? []).map((a) => `:${a.line}`).join(" ");
             const first = via.returned.at?.[0]?.line ?? node.line;

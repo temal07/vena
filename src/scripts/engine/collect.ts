@@ -2,8 +2,8 @@
  * collectVariables: walk one parsed file and return its Results. The
  * engine's entry point.
  */
-import { KNOWN_GLOBALS } from "../globals";
-import type { Results, Scope } from "../types";
+import { DATA_GLOBALS, KNOWN_GLOBALS } from "../globals";
+import type { Binding, Results, Scope } from "../types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { resolvePendingCalls } from "./calls";
 import { inheritConstructors, resolveFields } from "./classes";
@@ -13,6 +13,16 @@ import { trace } from "./trace-hook";
 import { attachUse } from "./uses";
 import { walkVariables } from "./walk";
 
+
+/** This file's stand-in for a data global; analyse merges them by name. */
+function globalBinding(results: Results, name: string): Binding {
+    let binding = results.globals.get(name);
+    if (!binding) {
+        binding = { name, line: 0, start: -1, file: state.currentFile, varType: "N/A", kind: "global", role: "declaration", uses: [] };
+        results.globals.set(name, binding);
+    }
+    return binding;
+}
 
 export function collectVariables(
     node: TSESTree.Node,
@@ -43,6 +53,7 @@ export function collectVariables(
     state.fieldReads = [];
     state.fieldThroughWrites = [];
     state.ancestors = [];
+    state.itemCalls = [];
     state.memberReads = [];
     state.memberWrites = [];
     state.pendingForeignWrites = [];
@@ -56,7 +67,8 @@ export function collectVariables(
     state.currentFeedsInferred = false;
     const results: Results = { 
         declarations: [], 
-        lookups: { resolved: 0, unresolved: 0, external: 0 }, 
+        lookups: { resolved: 0, unresolved: 0, external: 0 },
+        globals: new Map(),
         deferredCallFeeds: [],
         deferredMethodUses: [],
         deferredMemberReads: [],
@@ -89,6 +101,10 @@ export function collectVariables(
         if (!found) {
             if (KNOWN_GLOBALS.has(note.use.name)) results.lookups.external++;
             else results.lookups.unresolved++;
+            // `process.env.X`, `localStorage.getItem(k)`: data, so the use is kept.
+            if (DATA_GLOBALS.includes(note.use.name)) {
+                attachUse(globalBinding(results, note.use.name), note.use, note.inReturnStatement, note.fn);
+            }
             continue;
         }
         // it's its own start, skip

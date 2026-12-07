@@ -116,3 +116,35 @@ test("shapes: passing through an unresolved call is computed", () => {
     expect(feedsWithShapes(`const u = "x"; const host = new URL(u).hostname;`)).toContain("~u -[computed]-> host");
     expect(feedsWithShapes(`const t = 1; const capped = Math.min(t, 10);`)).toContain("~t -[computed]-> capped");
 });
+
+// ==== Callbacks: `xs.map((x) => …)` ====
+
+// `for (const x of xs)` linked xs to x; `xs.map((x) => …)` linked nothing, so
+// every value handled inside a callback looked like it came from nowhere. On
+// Provisr that hid a duplicated check: the same `rule.direction === "ingress"`
+// in a for-of and in a `.map`, only one of them traceable to `data`.
+
+test("each item of the receiver lands in the callback's parameter, like for-of", () => {
+    expect(feedsWithKeys(`function f(group) { group.rules.map((rule, i) => rule.source); }`)).toEqual([
+        "group -[part .rules]-> rule",
+    ]);
+    expect(feedsWithKeys(`function f(xs) { (xs ?? []).some(function (x) { return x; }); }`)).toEqual([
+        "xs -[part]-> x",
+    ]);
+});
+
+test("reduce puts the item second; sort puts it in both", () => {
+    expect(feedsWithKeys(`function f(xs) { const total = xs.reduce((sum, item) => sum + item.n, 0); }`)).toEqual([
+        "xs -[computed]-> total",
+        "xs -[part]-> item",
+    ]);
+    expect(feedsWithKeys(`function f(m) { m.items.sort((a, b) => a.n - b.n); }`)).toEqual([
+        "m -[part .items]-> a",
+        "m -[part .items]-> b",
+    ]);
+});
+
+test("only the call's own receiver, and only an inline callback", () => {
+    // `foo(xs)` is an argument of foo, not the receiver; `g` is not written here.
+    expect(feedsWithKeys(`function f(xs, g) { xs.map(g); foo(xs).map((z) => z); }`)).toEqual([]);
+});
