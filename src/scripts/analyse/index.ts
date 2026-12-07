@@ -6,8 +6,9 @@
 import { argLanding, argTargets, attachUse, carryLanding, collectVariables, landed, withShape, relativeSpecifierResolver, type SpecifierResolver } from "../engine";
 import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
-import type { Binding, ForeignReceiver, Graph, GraphEdge, Guard, Occurrence, Results, Use } from "../types";
-import { dirname, isAbsolute, resolve } from "path";
+import type { Binding, ForeignReceiver, Graph, GraphEdge, GraphNode, Guard, Occurrence, Results, Use } from "../types";
+import { DATA_GLOBALS } from "../globals";
+import { dirname, isAbsolute, join, resolve } from "path";
 import { allowsJsx, isProjectSource } from "./files";
 import { aliasCandidates, readPathsConfig } from "./config";
 import { resolveExportedName, resolveImport } from "./imports";
@@ -423,7 +424,7 @@ export async function analyse(projectDir: string): Promise<{
   };
 
   for (const fileResults of Object.values(treeResults)) {
-    for (const declaration of fileResults.declarations) {
+    for (const declaration of [...fileResults.declarations, ...fileResults.globals.values()]) {
       for (const use of declaration.uses) {
         if (!use.feeds?.some((fed) => fed.start < 0)) continue;
         // One entry per target, proven if any route to it was — the same rule
@@ -458,6 +459,24 @@ export async function analyse(projectDir: string): Promise<{
         }
       }
       graph.nodes.push({ ...declaration, id: nodeId(declaration.file, declaration.start) });
+    }
+  }
+
+  // The data globals (`process`, `window`, …): every file's uses on one node
+  // per name, so `process.env.X` read in two files is the same data. It has no
+  // file of its own; `(global)` under the project root keeps paths printable.
+  const globalNodes = new Map<string, GraphNode>();
+  for (const fileResults of Object.values(treeResults)) {
+    for (const [name, binding] of fileResults.globals) {
+      let node = globalNodes.get(name);
+      if (!node) {
+        const file = join(projectDir, "(global)");
+        const start = DATA_GLOBALS.indexOf(name);
+        node = { ...binding, file, start, line: 0, uses: [], id: nodeId(file, start) };
+        globalNodes.set(name, node);
+        graph.nodes.push(node);
+      }
+      node.uses.push(...binding.uses);
     }
   }
 

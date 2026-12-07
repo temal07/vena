@@ -10,6 +10,8 @@ import type { Graph, GraphEdge, GraphNode } from "./graph";
 /** `file:line` relative to the analyzed project root. Also the address format
  *  `resolveTarget` accepts, so anything printed can be pasted straight back. */
 export function where(graph: Graph, node: GraphNode): string {
+    // `process`, `window`: one node for the whole project, with no place.
+    if (node.kind === "global") return "global";
     return `${relative(graph.root, node.file)}:${node.line}`;
 }
 

@@ -18,7 +18,7 @@ export function strongerShape(a: FlowShape | undefined, b: FlowShape | undefined
 }
 
 /** How a read reaches the place it lands. See `flowHere`. */
-type Landing = { shape: FlowShape; into?: string; from?: string; change?: [number, number] };
+type Landing = { shape: FlowShape; into?: string; from?: string; change?: [number, number]; atItems?: boolean };
 
 /** A non-computed property key's name. */
 function keyName(prop: TSESTree.Property): string | undefined {
@@ -42,7 +42,7 @@ function keyName(prop: TSESTree.Property): string | undefined {
  * than guessed; and `change`, the expression that lands, when it computes
  * something new (step 3: shown in traces).
  */
-function flowHere(start: FlowShape = "same"): Landing {
+function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
     let shape = start;
     let candidate: string | undefined;   // key of the property just crossed
     let into: string | undefined;        // key under the outermost object crossed
@@ -77,6 +77,8 @@ function flowHere(start: FlowShape = "same"): Landing {
                 // `x.m()`'s receiver, walked straight from the call: the call
                 // computes something from it.
                 if (parent.callee.type === "MemberExpression" && parent.callee.object === child) {
+                    // `xs.map((x) => …)`, asked from `itemFeeds`: an item of xs lands in x.
+                    if (parent === itemsOf) return { ...landing(child, strongerShape(shape, "part")), atItems: true };
                     return landing(parent, strongerShape(shape, "computed"));
                 }
                 // An argument — or, walked straight from the call, the value of
@@ -155,6 +157,31 @@ function flowHere(start: FlowShape = "same"): Landing {
         }
     }
     return landing(state.ancestors[0]!, shape);
+}
+
+/**
+ * `xs.map((x) => …)`, `xs.filter(…)`, `xs.forEach(…)` and the rest of
+ * `ITEM_PARAMS`: each item of xs lands in the callback's parameter, as it does
+ * in `for (const x of xs)`. For the value being read now, one feed per
+ * parameter of every such call whose receiver it lands as; none otherwise.
+ *
+ * Proven, not inferred, although the method itself never resolves: the
+ * callback is written right there, and these names mean "call this with each
+ * item" on arrays, sets, maps and the usual array-likes.
+ */
+export function itemFeeds(): Feed[] {
+    const out: Feed[] = [];
+    for (const { call, targets } of state.itemCalls) {
+        const land = flowHere("same", call);
+        if (!land.atItems) continue;
+        for (const target of targets) {
+            const fed = feedOf(target, false);
+            fed.shape = land.shape;
+            if (land.from !== undefined) fed.from = land.from;
+            out.push(fed);
+        }
+    }
+    return out;
 }
 
 /** Back-compat for callers that only want the shape. */

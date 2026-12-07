@@ -6,7 +6,7 @@ import type { Results, Scope } from "../../types";
 import { newedClassOf, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf } from "../scope";
-import { stampedFeed } from "../shapes";
+import { itemFeeds, stampedFeed } from "../shapes";
 import { state } from "../state";
 import { trace } from "../trace-hook";
 import { makeUse } from "../uses";
@@ -22,6 +22,8 @@ export function visitIdentifier(node: TSESTree.Identifier, results: Results, sta
         // every use.
         use.feeds = state.currentFeedTargets.map(t => stampedFeed(t));
     }
+    const items = itemFeeds();
+    if (items.length > 0) use.feeds = [...(use.feeds ?? []), ...items];
     if (state.currentCallee?.identifier === node) use.call = state.currentCallee.call;
     // 
     // Looks up the declaration of this identifier name in the scope stack,

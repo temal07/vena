@@ -3,6 +3,7 @@
  */
 import type { Binding, Use } from "../types";
 import { conditionsHere } from "./conditions";
+import { howUsed } from "./how";
 import { type Feed, state } from "./state";
 
 
@@ -58,6 +59,8 @@ export function makeUse(idNode: any): Use {
         start: idNode.range?.[0] ?? -1,
         file: state.currentFile,
     };
+    const how = howUsed(idNode);
+    if (how) use.how = how;
     // Only a use that carries a value somewhere can be asked "when?".
     if (state.currentFeedTargets.length > 0 || state.inReturnStatement) {
         const when = conditionsHere();

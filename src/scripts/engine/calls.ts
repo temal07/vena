@@ -141,6 +141,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
     // but their feeds can hold this file's placeholders (`f(C.m(x))`) too.
     const uses = [
         ...results.declarations.flatMap((declaration) => declaration.uses),
+        ...[...results.globals.values()].flatMap((global) => global.uses),
         ...results.deferredMethodUses.map((deferredUse) => deferredUse.use),
         ...results.deferredMemberReads.map((deferredRead) => deferredRead.use),
     ];

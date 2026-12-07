@@ -163,6 +163,13 @@ export type EngineState = {
     declaratorKeys: Map<number, string>;
     /** The nodes being walked, outermost first — what shapeHere reads. */
     ancestors: TSESTree.Node[];
+    /** Each inline function's parameters by position, so a call like
+     *  `xs.map((x) => …)` can find the `x` its items land in. */
+    callbackSlots: WeakMap<TSESTree.Node, ParamSlot[]>;
+    /** Array-style calls whose receiver is being walked, innermost last: a
+     *  value that lands as that call's receiver also feeds these parameters,
+     *  one item at a time. See `itemFeeds` in shapes.ts. */
+    itemCalls: { call: TSESTree.Node; targets: Binding[] }[];
 };
 
 export const state: EngineState = {
@@ -202,6 +209,8 @@ export const state: EngineState = {
     traceDepth: 0,
     declaratorKeys: new Map<number, string>(),
     ancestors: [],
+    callbackSlots: new WeakMap<TSESTree.Node, ParamSlot[]>(),
+    itemCalls: [],
 };
 
 /**

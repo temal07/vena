@@ -36,7 +36,10 @@ export type Kind = "function" |
     "conditional" |
     "catch" |
     "import" |
-    "field"
+    "field" |
+    /** A runtime global holding data (`process`, `window`, `localStorage`):
+     *  one node for the whole project, with no file or line of its own. */
+    "global"
 ;
 
 /**
@@ -216,12 +219,66 @@ export interface Use {
      *  the start offset of that call. With `feeds[].call` it identifies one call
      *  site exactly, which line numbers can't when a call spans lines. */
     call?: number;
+    /** What the code does with the value here (`.status` read, passed to
+     *  `expect`, compared `=== 200`); see `UseHow`. Absent when the walk
+     *  can't tell. */
+    how?: UseHow;
     /** The conditions this use only runs under, within its function, innermost
      *  first: the enclosing `if`s, ternaries and `&&`s, and the early exits
      *  before it (`if (x) return;` means what follows runs only when `x` is
      *  false). Source ranges here; analyse.ts turns them into text. */
     when?: Guard[];
 }
+
+/**
+ * How one use is used. Read in two parts, like the code itself:
+ *
+ *   res.status === 200          chain [".status"]                 role compared, detail "=== 200"
+ *   email.trim().toLowerCase()  chain [".trim()", ".toLowerCase()"], then the role of the whole
+ *   if (user) …                 no chain                          role checked
+ *   expect(res)                 no chain                          role passed, detail "expect"
+ *   res.headers = h             no chain                          role changed, detail ".headers"
+ *
+ * Tool 1 prints it ("uses: .status read · passed to expect"); tool 2 compares
+ * chains to find code that already does the same thing to the same data.
+ */
+export interface UseHow {
+    /** Property reads and calls applied to the value right where it's used,
+     *  in order: `.status`, `.trim()`, `.split(",")`, `[]` for a computed
+     *  key, `()` for calling the value itself, `await`. Arguments are short
+     *  source text: literals as written, names, `…` for anything longer. */
+    chain?: string[];
+    /** What the code does with the result of that chain. */
+    role: UseRole;
+    /** The specifics, as short source text: the callee it's passed to, the
+     *  comparison, the property written, the variable it's stored in. */
+    detail?: string;
+}
+
+/**
+ *   checked    a condition: `if (x)`, `x && …`, `!x`, `x ? … : …`, `typeof x`
+ *   compared   `x === 200`, `x < n`, `switch (x)`
+ *   computed   arithmetic: `x + 1`, `-x`
+ *   defaulted  `x ?? fallback`
+ *   passed     an argument: `f(x)`, `new Foo(x)`
+ *   stored     a variable's value: `const y = x`, `y = x`
+ *   placed     inside an object or array literal: `{ key: x }`, `[x]`
+ *   returned   `return x`, `() => x`
+ *   thrown     `throw x`
+ *   changed    a property of it written: `x.headers = h`, `x.n++`, `delete x.k`
+ *   reassigned the variable itself written: `x = …`, `x++`
+ *   spread     `...x`
+ *   iterated   `for (… of x)`, `for (… in x)`
+ *   formatted  inside a template string
+ *   rendered   inside JSX: `{x}`, `attr={x}`
+ *   key        used as a computed key: `obj[x]`
+ *   statement  the whole expression is a statement; its result is dropped
+ *   other      anything else
+ */
+export type UseRole =
+    | "checked" | "compared" | "computed" | "defaulted" | "passed" | "stored" | "placed"
+    | "returned" | "thrown" | "changed" | "reassigned" | "spread" | "iterated" | "formatted"
+    | "rendered" | "key" | "statement" | "other";
 
 /** One condition: the source range of a test, and whether it must be false. */
 export type Guard = { range: [number, number]; not?: boolean };
@@ -351,6 +408,10 @@ export interface Results {
          *  method (`console`, `Bun`, `push`) that this project never declares. */
         external: number;
     };
+    /** Uses of the runtime globals that hold data (`DATA_GLOBALS`), by name.
+     *  analyse merges every file's into one `global` node per name, so
+     *  `process.env.X` read in two files is the same data. */
+    globals: Map<string, Binding>;
     /**
      * Call sites whose callee (e.g. greet(name)) was an import, so the 
      * params to feed weren't knowable during walk-time. Resolved in step 2

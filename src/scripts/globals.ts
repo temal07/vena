@@ -52,3 +52,14 @@ export const BUILTIN_METHODS = new Set([
 ]);
 
 export const KNOWN_GLOBALS = new Set([...GLOBAL_NAMES, ...BUILTIN_METHODS]);
+
+/**
+ * The globals that hold the program's data rather than its tools:
+ * `process.env.ADMIN_EMAILS`, `window.location`, `localStorage.getItem(…)`.
+ * Their uses are kept, on one node per name for the whole project, so two
+ * files reading the same setting are seen reading the same data. `console`,
+ * `Math` or `JSON` would only add noise, so they stay dropped.
+ */
+export const DATA_GLOBALS = [
+    "process", "window", "document", "localStorage", "sessionStorage", "location", "navigator", "globalThis",
+];
