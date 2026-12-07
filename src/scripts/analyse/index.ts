@@ -519,6 +519,7 @@ export async function analyse(projectDir: string): Promise<{
         if (fed.shape && fed.shape !== "same") occurrence.shape = fed.shape;
         if (fed.into !== undefined) occurrence.into = fed.into;
         if (fed.from !== undefined) occurrence.from = fed.from;
+        if (fed.fromPath !== undefined) occurrence.fromPath = fed.fromPath;
         if (fed.change) occurrence.change = changeText(use.file, fed.change);
         if (use.when) occurrence.when = whenText(use.file, use.when);
         edge.occurrences.push(occurrence);
@@ -538,6 +539,14 @@ export async function analyse(projectDir: string): Promise<{
     if (shapes.size === 1 && only !== "same") edge.shape = only;
   }
   graph.edges.push(...edgesByKey.values());
+
+  // Imports, so an address can name data by the name a file imports it as.
+  graph.imports = [];
+  for (const [binding, real] of linkedImports) {
+    if (binding.typeOnly) continue;
+    const target = nodeId(real.file, real.start);
+    if (nodeIds.has(target)) graph.imports.push({ file: binding.file, line: binding.line, name: binding.name, target });
+  }
 
   // Roll every file's lookup tally into one. Without this the counts stay
   // buried in each file's Results and the only way to read them is to attach

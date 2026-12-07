@@ -18,7 +18,30 @@ export function strongerShape(a: FlowShape | undefined, b: FlowShape | undefined
 }
 
 /** How a read reaches the place it lands. See `flowHere`. */
-type Landing = { shape: FlowShape; into?: string; from?: string; change?: [number, number]; atItems?: boolean };
+type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean };
+
+/**
+ * The properties read in a row from the value at the top of `ancestors`,
+ * joined with dots, when there is more than one: `process.env.ADMIN_EMAILS`
+ * gives `env.ADMIN_EMAILS`. Stops at a method (`x.a.b()` gives only `a`), a
+ * computed key, or anything that isn't a property read; `x!.a` reads through.
+ */
+function fieldPath(): string | undefined {
+    const fields: string[] = [];
+    let node = state.ancestors[state.ancestors.length - 1];
+    for (let i = state.ancestors.length - 2; i >= 0 && node; i--) {
+        const parent = state.ancestors[i]!;
+        if (parent.type === "TSNonNullExpression" && parent.expression === node) { node = parent; continue; }
+        if (parent.type !== "MemberExpression" || parent.object !== node || parent.computed) break;
+        const above = state.ancestors[i - 1];
+        if (above?.type === "CallExpression" && above.callee === parent) break;
+        const name = fieldNameOf(parent.property);
+        if (name === undefined) break;
+        fields.push(name);
+        node = parent;
+    }
+    return fields.length > 1 ? fields.join(".") : undefined;
+}
 
 /** A non-computed property key's name. */
 function keyName(prop: TSESTree.Property): string | undefined {
@@ -53,10 +76,14 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
         !(leafGrand?.type === "CallExpression" && leafGrand.callee === leafParent)
         ? fieldNameOf(leafParent.property)
         : undefined;
+    const fromPath = from !== undefined ? fieldPath() : undefined;
 
     const landing = (child: TSESTree.Node, final: FlowShape): Landing => {
         const out: Landing = { shape: final };
-        if (final === "part" && from !== undefined) out.from = from;
+        if (final === "part" && from !== undefined) {
+            out.from = from;
+            if (fromPath !== undefined) out.fromPath = fromPath;
+        }
         if (final === "contained" && into !== undefined) out.into = into;
         if (final === "computed" || final === "result") out.change = [child.range[0], child.range[1]];
         return out;
@@ -178,6 +205,7 @@ export function itemFeeds(): Feed[] {
             const fed = feedOf(target, false);
             fed.shape = land.shape;
             if (land.from !== undefined) fed.from = land.from;
+            if (land.fromPath !== undefined) fed.fromPath = land.fromPath;
             out.push(fed);
         }
     }
@@ -204,10 +232,13 @@ export function withShape<T extends { shape?: FlowShape }>(fed: T, outer: FlowSh
 
 /** `e` with the property and change its placeholder `fed` recorded, unless
  *  `e` has its own. */
-export function carryLanding<T extends { into?: string; from?: string; change?: [number, number] }>(e: T, fed: T): T {
+export function carryLanding<T extends { into?: string; from?: string; fromPath?: string; change?: [number, number] }>(e: T, fed: T): T {
     const out = { ...e };
     if (out.into === undefined && fed.into !== undefined) out.into = fed.into;
-    if (out.from === undefined && fed.from !== undefined) out.from = fed.from;
+    if (out.from === undefined && fed.from !== undefined) {
+        out.from = fed.from;
+        if (fed.fromPath !== undefined) out.fromPath = fed.fromPath;
+    }
     if (out.change === undefined && fed.change !== undefined) out.change = fed.change;
     return out;
 }
@@ -222,7 +253,11 @@ export function throughUnknownCall(fed: Feed): Feed {
 export function landed<T extends Feed>(fed: T, how: { shape?: FlowShape; into?: string; from?: string }): T {
     const out = withShape(fed, how.shape);
     if (how.into !== undefined) out.into = how.into;
-    if (how.from !== undefined) out.from = how.from;
+    if (how.from !== undefined) {
+        // A destructured parameter's key replaces the argument's own path.
+        out.from = how.from;
+        delete out.fromPath;
+    }
     return out;
 }
 
@@ -242,6 +277,7 @@ export function stampedFeed(target: Binding, start?: FlowShape): Feed {
     if (land.shape !== "same") fed.shape = land.shape;
     if (land.into !== undefined) fed.into = land.into;
     if (land.from !== undefined) fed.from = land.from;
+    if (land.fromPath !== undefined) fed.fromPath = land.fromPath;
     if (land.change) fed.change = land.change;
     return fed;
 }

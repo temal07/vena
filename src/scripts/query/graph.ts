@@ -8,12 +8,14 @@ import type { Binding, FlowShape } from "../types";
 export type GraphNode = Binding & { id: string };
 export type Occurrence = {
     file: string; line: number; code: string; argOf?: number; resultOf?: number;
-    shape?: FlowShape; into?: string; from?: string; change?: string;
+    shape?: FlowShape; into?: string; from?: string; fromPath?: string; change?: string;
     /** Conditions the flow happens under, innermost first; see types.ts. */
     when?: string[];
 };
 export type GraphEdge = { source: string; target: string; occurrences: Occurrence[]; inferred?: boolean; shape?: FlowShape };
-export type Graph = { root: string; nodes: GraphNode[]; edges: GraphEdge[] };
+/** An import that reached a project declaration; see types.ts. */
+export type GraphImport = { file: string; line: number; name: string; target: string };
+export type Graph = { root: string; nodes: GraphNode[]; edges: GraphEdge[]; imports?: GraphImport[] };
 
 export type Direction = "forward" | "backward";
 

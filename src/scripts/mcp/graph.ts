@@ -9,9 +9,16 @@ import { Glob } from "bun";
 import { stat } from "fs/promises";
 import { resolve } from "path";
 import { analyse, isProjectSource } from "../analyse";
+import { buildDataIndex, type DataIndex } from "../existing/origins";
 import { indexGraph, type Graph, type GraphIndex } from "../query/graph";
 
-export type FreshGraph = { graph: Graph; index: GraphIndex };
+export type FreshGraph = {
+    graph: Graph;
+    index: GraphIndex;
+    /** Tool 2's index of every read by where its data comes from. Built on
+     *  first use, then kept until the graph is rebuilt. */
+    data(): DataIndex;
+};
 
 /** The same files `analyse` reads, so a change it would see is a change here. */
 const SOURCES = new Glob("**/*.{ts,tsx,js,jsx,mjs,cjs}");
@@ -41,7 +48,9 @@ export function graphSource(projectDir: string): () => Promise<FreshGraph> {
         // analyse's graph type is the engine's; the query side reads the same
         // JSON shape under its own type, as vena-trace does after a JSON round trip.
         const graph = (await analyse(projectDir)).graph as Graph;
-        const fresh = { graph, index: indexGraph(graph) };
+        const index = indexGraph(graph);
+        let data: DataIndex | undefined;
+        const fresh: FreshGraph = { graph, index, data: () => (data ??= buildDataIndex(graph, index)) };
         built = { signature: current, fresh };
         return fresh;
     }

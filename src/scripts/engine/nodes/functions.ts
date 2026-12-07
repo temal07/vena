@@ -94,6 +94,8 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
     if (funcBinding) {
         funcBinding.params = paramDeclarations;
         funcBinding.slots = slots;
+        // Where the body ends, so a line can be placed inside its function.
+        if (node.loc) funcBinding.endLine = node.loc.end.line;
     }
     trace("scope", `enter function ${node.id?.name ?? "(anonymous)"} — its parameters start this scope`, 1);
     // push the function now that params are filled in paramDeclarations
