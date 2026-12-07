@@ -98,6 +98,9 @@ export interface Binding {
     name: string;
     /** 1-based source line of the declaration (from `loc`, not `range`). */
     line: number;
+    /** For a function (or a variable naming one, `const f = () => …`): the
+     *  last line of its body, so tool 2 can say which function a line is in. */
+    endLine?: number;
     /** The `var` / `let` / `const` keyword for variable declarations;
      *  `""` or `"N/A"` for kinds where a declaration keyword doesn't apply
      *  (params, functions, classes, types, catch params). */
@@ -211,6 +214,11 @@ export interface Use {
         into?: string;
         /** `part`: this property of the source (`share.id`). */
         from?: string;
+        /** `part`: every property taken in a row, when that's more than one:
+         *  `process.env.ADMIN_EMAILS` has `from` `env` and `fromPath`
+         *  `env.ADMIN_EMAILS`. Read as `fromPath ?? from`. Kept apart from
+         *  `from`, which traces match against `into` one property at a time. */
+        fromPath?: string;
         /** `computed` or `result`: the source range of the expression that
          *  lands — shown in traces as the change itself. */
         change?: [number, number];
@@ -494,6 +502,8 @@ export type Occurrence = {
     into?: string;
     /** The target receives this property of the source. */
     from?: string;
+    /** Every property it receives, when more than one; see `Use.feeds`. */
+    fromPath?: string;
     /** The expression that computes what arrives, as source text. */
     change?: string;
     /** The conditions this flow happens under, innermost first, as source
@@ -524,4 +534,11 @@ export type Graph = {
     root: string;
     nodes: GraphNode[];
     edges: GraphEdge[];
+    /** Every import that reached a declaration in the project: the name as
+     *  the importing file knows it, and the node it means. Imports aren't
+     *  nodes, so this is how `attachments.ts:env` finds `server/env.ts`. */
+    imports?: GraphImport[];
 };
+
+/** `import env from "./env"` in one file: `env` there is `target`. */
+export type GraphImport = { file: string; line: number; name: string; target: string };

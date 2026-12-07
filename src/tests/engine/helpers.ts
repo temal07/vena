@@ -246,3 +246,19 @@ export function howOf(source: string): string[] {
         return `${decl.name}@${use.line}: ${chain}${how.role}${how.detail ? ` ${how.detail}` : ""}`;
     });
 }
+
+/** `name -[part path]-> target` for part feeds, with the full path when there is one. */
+export function feedsWithPaths(source: string): string[] {
+    const ast = parse(source, { loc: true, range: true });
+    const results = collectVariables(ast as any, "/test.ts");
+    const output: string[] = [];
+    for (const decl of [...results.declarations, ...results.globals.values()]) {
+        for (const use of decl.uses) {
+            for (const fed of use.feeds ?? []) {
+                if (fed.shape !== "part") continue;
+                output.push(`${decl.name} -[part ${fed.fromPath ?? fed.from ?? ""}]-> ${fed.name}`);
+            }
+        }
+    }
+    return output.sort();
+}

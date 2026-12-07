@@ -5,7 +5,7 @@
 import { expect, test } from 'bun:test';
 import { rm } from 'fs/promises';
 import { analyse } from '../../scripts/analyse';
-import { crossFileEdgesWithShapes, feedsWithKeys, feedsWithShapes, fixtureDir } from './helpers';
+import { crossFileEdgesWithShapes, feedsWithKeys, feedsWithPaths, feedsWithShapes, fixtureDir } from './helpers';
 
 // ==== Edge shapes: what arrives, not only where ====
 
@@ -147,4 +147,34 @@ test("reduce puts the item second; sort puts it in both", () => {
 test("only the call's own receiver, and only an inline callback", () => {
     // `foo(xs)` is an argument of foo, not the receiver; `g` is not written here.
     expect(feedsWithKeys(`function f(xs, g) { xs.map(g); foo(xs).map((z) => z); }`)).toEqual([]);
+});
+
+// ==== Full field path ====
+
+// A part feed kept only the first property taken: `process.env.ADMIN_EMAILS`
+// arrived as `.env`, so two places reading different variables looked like
+// the same data, and two reading the same one couldn't be told apart from
+// that. `fromPath` keeps every property in the row; `from` is unchanged.
+
+test("a part keeps every property taken in a row", () => {
+    expect(feedsWithPaths(`const admins = process.env.ADMIN_EMAILS;`)).toEqual([
+        "process -[part env.ADMIN_EMAILS]-> admins",
+    ]);
+    expect(feedsWithPaths(`function f(c) { const m = c.req.raw!.method; const id = c.id; }`)).toEqual([
+        "c -[part id]-> id",
+        "c -[part req.raw.method]-> m",
+    ]);
+});
+
+test("the path stops at a method call and at a computed key", () => {
+    // `x.a.b()` computes from x.a: not a part. `x.c[k].d` stops at `[k]`, so
+    // only `c` is known, and one property needs no path beyond `from`.
+    expect(feedsWithPaths(`function f(x, k) { const a = x.a.b(); const b = x.c[k].d; }`)).toEqual(["x -[part c]-> b"]);
+});
+
+test("both branches of a ternary keep their own path", () => {
+    expect(feedsWithPaths(`const v = ok ? process.env.ADMIN_EMAILS : process.env.NEXT_PUBLIC_ADMIN_EMAILS;`)).toEqual([
+        "process -[part env.ADMIN_EMAILS]-> v",
+        "process -[part env.NEXT_PUBLIC_ADMIN_EMAILS]-> v",
+    ]);
 });

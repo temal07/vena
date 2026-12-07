@@ -35,6 +35,8 @@ function fileMatches(graph: Graph, node: GraphNode, spec: string): boolean {
  *   compose.ts:res   — the node named `res` in that file
  *   compose.ts:38:res — the node named `res` on that line, the form agents
  *                      tend to write, and the one ambiguity hints print
+ *   global:process   — a data global (`process`, `window`, …), which has no
+ *                      file or line of its own
  *
  * Split on the *last* colon so paths keep working, then let the right-hand side
  * decide: all digits means a line number, anything else means a name.
@@ -44,6 +46,9 @@ function fileMatches(graph: Graph, node: GraphNode, spec: string): boolean {
  * into an id arithmetically — resolution is a scan.
  */
 export function resolveTarget(graph: Graph, address: string): GraphNode[] {
+    // `global:process`: a data global has no file or line, so it has its own form.
+    const global = address.match(/^global:([\w$]+)$/);
+    if (global) return graph.nodes.filter((node) => node.kind === "global" && node.name === global[1]);
     const withName = lineAndName(address);
     if (withName) {
         return graph.nodes.filter((node) =>
@@ -71,7 +76,30 @@ export function resolveTarget(graph: Graph, address: string): GraphNode[] {
 export function addressProblem(address: string): string | undefined {
     if (address.includes(":")) return undefined;
     return `\`${address}\` names no file. Say which data you mean: file:line:name ` +
-        `(e.g. src/user.ts:42:email), file:name (src/user.ts:email) or file:line (src/user.ts:42).`;
+        `(e.g. src/user.ts:42:email), file:name (src/user.ts:email), file:line (src/user.ts:42), ` +
+        `or global:process for a global such as process.env.`;
+}
+
+/**
+ * For a `file:name` or `file:line:name` that matched no declaration: the
+ * declarations that name is *imported* from in that file, with the local
+ * name — the name code in that file reads it by, which may differ
+ * (`import env from "./env"` means a declaration called `default`).
+ */
+export function resolveImported(graph: Graph, address: string): { node: GraphNode; local: string }[] {
+    const colon = address.lastIndexOf(":");
+    if (colon === -1 || /^\d+$/.test(address.slice(colon + 1))) return [];
+    const name = address.slice(colon + 1);
+    const withName = lineAndName(address);
+    const filePart = withName ? withName.file : address.slice(0, colon);
+    const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+    const found = new Map<string, { node: GraphNode; local: string }>();
+    for (const imported of graph.imports ?? []) {
+        if (imported.name !== name || !pathMatches(graph, imported.file, filePart)) continue;
+        const node = byId.get(imported.target);
+        if (node) found.set(node.id, { node, local: name });
+    }
+    return [...found.values()];
 }
 
 /** How many matches an ambiguous address lists before it stops. */

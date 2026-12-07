@@ -6,7 +6,7 @@
  * that matches several declarations traces none of them and lists them instead
  * (capped), so the agent picks one rather than getting a trace of the wrong thing.
  */
-import { addressProblem, matchList, nearestNamed, resolveLine, resolveTarget, where } from "../query/address";
+import { addressProblem, matchList, nearestNamed, resolveImported, resolveLine, resolveTarget, where } from "../query/address";
 import type { Graph, GraphIndex, GraphNode } from "../query/graph";
 import { formatTrace } from "../query/plain";
 import { traverse, type TraverseOptions } from "../query/traverse";
@@ -33,6 +33,13 @@ export function dependents(graph: Graph, index: GraphIndex, target: string, opti
     }
 
     if (starts.length === 1) return { text: trace(starts[0]!) };
+
+    // A name the file imports: trace the declaration it comes from.
+    const imported = resolveImported(graph, target);
+    if (imported.length === 1) {
+        const node = imported[0]!.node;
+        return { text: `${target} is imported; traced its declaration, ${address(node)}.\n\n${trace(node)}` };
+    }
 
     // `file:line:name` with the line a little off: the name decides.
     const nearest = nearestNamed(graph, target);
