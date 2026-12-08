@@ -75,13 +75,20 @@ function normStep(step: string): string {
     return step.replace(/\((.*)\)$/, (_, args: string) => `(${args === "" ? "" : args.split(", ").map(normArg).join(", ")})`);
 }
 
-/** The role as an operation, when it is one: `compared === "ingress"`,
- *  `checked !`, `passed isPublicCidr`. Storing, returning or dropping the
- *  value is not something done *to* it. */
+/** `===`, `!==`, `==` and `!=` are one comparison: testing a condition and
+ *  testing its opposite handle the same case, so `!(m === "GET" || m ===
+ *  "HEAD")` and `m !== "GET" && m !== "HEAD"` are the same check. */
+const EQUALITY = new Set(["===", "!==", "==", "!="]);
+
+/** The role as an operation, when it is one: `compared == "ingress"`,
+ *  `checked`, `passed isPublicCidr`. Storing, returning or dropping the
+ *  value is not something done *to* it. Polarity is dropped: `x` and `!x`
+ *  are one check, `===` and `!==` one comparison (see EQUALITY). */
 function roleToken(how: UseHow): string | undefined {
     if (JUDGED.has(how.role)) {
-        const detail = (how.detail ?? "").replace(/^(&&|\|\|)$/, "");
-        const [op, ...rest] = detail.split(" ");
+        const detail = (how.detail ?? "").replace(/^(&&|\|\||!)$/, "");
+        const [rawOp, ...rest] = detail.split(" ");
+        const op = rawOp && EQUALITY.has(rawOp) ? "==" : rawOp;
         const rhs = rest.join(" ");
         if (!rhs) return `${how.role}${op ? ` ${op}` : ""}`;
         return `${how.role} ${op} ${/^[A-Z][\w$]*\.[\w$]+$/.test(rhs) ? rhs : normArg(rhs)}`;
@@ -105,11 +112,11 @@ const commonPrefix = (a: string[], b: string[]) => {
 
 const hasSpecificValue = (op: string) =>
     (op.match(/"[^"]*"|-?\b\d+(\.\d+)?\b/g) ?? []).some((literal) => !TRIVIAL_LITERALS.has(literal));
-const isEnumCompare = (op: string) => /^compared (===|!==|==|!=) [A-Z][\w$]*\.[\w$]+$/.test(op) || op === "compared case";
+const isEnumCompare = (op: string) => /^compared == [A-Z][\w$]*\.[\w$]+$/.test(op) || op === "compared case";
 const isLoopBound = (op: string) => /^compared (<|<=|>|>=) _$/.test(op);
-const isFlagCheck = (op: string) => /^checked( !)?$/.test(op);
+const isFlagCheck = (op: string) => op === "checked";
 /** `x.id === y.id`: equal to some other value, no literal. */
-const isVariableCompare = (op: string) => /^compared (===|!==|==|!=) _$/.test(op);
+const isVariableCompare = (op: string) => op === "compared == _";
 
 /** Matched operations that say nothing on their own. A match made only of
  *  these is dropped — unless the agent's code is only these too. */
@@ -144,7 +151,13 @@ const paramNames = (fn: GraphNode) => (fn.params ?? []).map((p) => p.name);
 
 /* ----------------------------------------------------------------- match */
 
-type QueryUse = { fields: string; ops: string[]; via: boolean; inferred: boolean };
+type QueryUse = {
+    fields: string; ops: string[]; via: boolean; inferred: boolean;
+    /** The operations with any leading field reads dropped, for comparing
+     *  with a helper's: `formatAmount(cents)` does `/ 100` to its input,
+     *  and `invoice.amountCents / 100` does it to a field. */
+    bare: string[];
+};
 
 /** One location's best overlap with each query use. */
 type Tally = { file: string; fn?: GraphNode; best: number[]; lines: number[]; ops: Set<string> };
@@ -160,7 +173,12 @@ export function findExisting(graph: Graph, index: GraphIndex, data: DataIndex, t
     if (snippet.error !== undefined) return { error: snippet.error };
 
     const query: QueryUse[] = snippet.steps
-        .map((step: SnippetStep) => ({ ...tokens(step.how, step.via.length === 0), via: step.via.length > 0, inferred: step.inferred === true }))
+        .map((step: SnippetStep) => ({
+            ...tokens(step.how, step.via.length === 0),
+            bare: tokens(step.how, true).ops,
+            via: step.via.length > 0,
+            inferred: step.inferred === true,
+        }))
         .filter((q) => q.ops.length > 0);
     const total = query.reduce((sum, q) => sum + q.ops.length, 0);
     if (total === 0) return { error: "The code reads the data but does nothing to it (no calls, checks or comparisons) — nothing to compare." };
@@ -279,12 +297,12 @@ export function findExisting(graph: Graph, index: GraphIndex, data: DataIndex, t
                 if (!use.how) continue;
                 const helperOps = tokens(use.how, true).ops;
                 query.forEach((q, qi) => {
-                    const k = commonPrefix(q.ops, helperOps);
+                    const k = commonPrefix(q.bare, helperOps);
                     // Only operations with a specific value say "this is the same logic".
-                    if (k === 0 || !q.ops.slice(0, k).some(hasSpecificValue)) return;
+                    if (k === 0 || !q.bare.slice(0, k).some(hasSpecificValue)) return;
                     if (k > best[qi]!) best[qi] = k;
                     lines.push(use.line);
-                    for (const op of q.ops.slice(0, k)) ops.add(op);
+                    for (const op of q.bare.slice(0, k)) ops.add(op);
                 });
             }
         }

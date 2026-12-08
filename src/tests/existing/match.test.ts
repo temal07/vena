@@ -52,6 +52,17 @@ test("weak: a small named helper does the same operation, with a specific value,
     ]);
 });
 
+test("weak: the agent's step on a field of an item still matches a helper's step on its input", async () => {
+    // bob: `list.map((invoice) => (invoice.amountCents / 100).toFixed(2))` next
+    // to `formatAmount(cents)` doing `cents / 100`.
+    expect(await existing({
+        "format.ts": `export function formatAmount(cents) { return "$" + (cents / 100).toFixed(2); }`,
+        "list.ts": `export function total(list) { return list.length; }`,
+    }, "list.ts:1:list", `list.map((invoice) => (invoice.amountCents / 100).toFixed(2))`)).toEqual([
+        "weak format.ts:1 in formatAmount 1/3",
+    ]);
+});
+
 test("noise: enum branching, loop bounds and calling the data's own helper are not matches", async () => {
     const files = {
         "a.ts": `enum Kind { A, B }\nexport function f(k: Kind, xs) { if (k === Kind.A) {} for (let i = 0; i < xs.length; i++) {} }\nexport function g(k: Kind, xs) { if (k === Kind.A) {} for (let i = 0; i < xs.length; i++) {} }\nexport const helper = (x) => x + 1;\nexport function h() { helper(1); helper(2); }`,
@@ -107,5 +118,21 @@ test("one comparison with some other value is too thin; two together are logic",
     expect(await existing(files, "a.ts:3:p", `p.x !== ev.x || p.y !== ev.y`)).toEqual([
         "strong a.ts:1 in f 2/2",
         "strong a.ts:2 in g 2/2",
+    ]);
+});
+
+test("a condition and its opposite are the same check: === and !==, x and !x", async () => {
+    // Hono: `!== GET && !== HEAD` in one middleware, `=== GET || === HEAD` in
+    // another. An agent asking with one form missed every copy in the other.
+    const files = {
+        "a.ts": `export function a(m) { if (!(m.method === "GET" || m.method === "HEAD")) return; }\nexport function b(m) { if (m.method !== "GET" && m.method !== "HEAD") return; }\nexport function c(m) { if (!m.ok) return; }\nexport function main(m) { a(m); b(m); c(m); }`,
+    };
+    expect(await existing(files, "a.ts:4:m", `if (m.method !== "GET" && m.method !== "HEAD") {}`)).toEqual([
+        "strong a.ts:1 in a 2/2",
+        "strong a.ts:2 in b 2/2",
+    ]);
+    expect(await existing(files, "a.ts:4:m", `m.method === "GET" || m.method === "HEAD"`)).toEqual([
+        "strong a.ts:1 in a 2/2",
+        "strong a.ts:2 in b 2/2",
     ]);
 });
