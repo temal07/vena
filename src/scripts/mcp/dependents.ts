@@ -11,13 +11,19 @@ import type { Graph, GraphIndex, GraphNode } from "../query/graph";
 import { formatTrace } from "../query/plain";
 import { traverse, type TraverseOptions } from "../query/traverse";
 
-export type DependentsOptions = Pick<TraverseOptions, "strict" | "maxDepth" | "maxNodes">;
+export type DependentsOptions = Pick<TraverseOptions, "strict" | "maxDepth" | "maxNodes"> & {
+    /** List uses in test files instead of only counting them. */
+    tests?: boolean;
+    /** Each step's `uses:` line. Default true. */
+    uses?: boolean;
+};
 
 export type DependentsAnswer = { text: string; isError?: boolean };
 
 export function dependents(graph: Graph, index: GraphIndex, target: string, options: DependentsOptions = {}): DependentsAnswer {
-    const traceOptions: TraverseOptions = { ...options, direction: "forward" };
-    const trace = (start: GraphNode) => formatTrace(graph, traverse(graph, index, start, traceOptions)).join("\n");
+    const traceOptions: TraverseOptions = { strict: options.strict, maxDepth: options.maxDepth, maxNodes: options.maxNodes, direction: "forward" };
+    const trace = (start: GraphNode) =>
+        formatTrace(graph, traverse(graph, index, start, traceOptions), { uses: options.uses ?? true, concise: options.uses ?? true, tests: options.tests }).join("\n");
     const address = (node: GraphNode) => `${where(graph, node)}:${node.name}`;
 
     const problem = addressProblem(target);
