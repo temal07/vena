@@ -8,7 +8,7 @@ import {
     DEFAULT_DEPTH, DEFAULT_MAX, indexGraph,
     type Direction, type Graph, type GraphNode, type TraceResult,
 } from "./graph";
-import { addressProblem, matchList, nearestNamed, resolveLine, resolveTarget, where } from "./address";
+import { addressProblem, matchList, nearestNamed, resolveImported, resolveLine, resolveTarget, where } from "./address";
 import { traverse } from "./traverse";
 import { formatTrace } from "./plain";
 import { buildView } from "./view";
@@ -24,7 +24,8 @@ const USAGE =
     "  <target>      what to trace, always with its file: file:line:name\n" +
     "                (`compose.ts:38:res`), file:name (`compose.ts:res`) or\n" +
     "                file:line (`compose.ts:38`). Ambiguous input lists the matches\n" +
-    "                with addresses you can paste back. A line that declares\n" +
+    "                with addresses you can paste back. A name the file imports\n" +
+    "                traces the declaration it comes from. A line that declares\n" +
     "                nothing traces the flow through that line.\n" +
     "  [graph.json]  graph to read (default: ./graph.json, written by `vena`)\n" +
     "  --back        where did this value come from? (default: where does it go?)\n" +
@@ -288,6 +289,17 @@ async function main(): Promise<void> {
             console.log(`vena-trace: opened ${out}`);
         }
         : undefined;
+
+    // A name the file imports rather than declares: trace the declaration it
+    // comes from. Several (a file spec matching more than one file) list below.
+    if (starts.length === 0) {
+        const imported = resolveImported(graph, target).map(({ node }) => node);
+        if (imported.length === 1) {
+            console.log(`vena-trace: ${target} is imported; tracing its declaration, ${where(graph, imported[0]!)}:${imported[0]!.name}.`);
+            console.log("");
+        }
+        starts.push(...imported);
+    }
 
     // `file:line:name` with the line a little off: the name decides.
     if (starts.length === 0) {
