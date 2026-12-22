@@ -3,7 +3,7 @@
  * a line that declares nothing (the flow through it instead).
  */
 import { expect, test } from 'bun:test';
-import { addressProblem, matchList, MATCH_LIST_LIMIT, nearestNamed, resolveLine, resolveTarget, where, type Graph, type GraphNode } from '../../scripts/query';
+import { addressProblem, matchList, MATCH_LIST_LIMIT, nearestNamed, resolveImported, resolveLine, resolveTarget, where, type Graph, type GraphNode } from '../../scripts/query';
 import { GRAPH, graphOf } from './helpers';
 
 /* ---------------------------------------------------------- resolveTarget */
@@ -119,6 +119,29 @@ test("resolveLine: an address that isn't file:line, or a line that reads nothing
 });
 
 /* ------------------------------------------------ addresses name a file */
+
+/* -------------------------------------------------------- resolveImported */
+
+const IMPORTS = {
+    "util.ts": "export function clean(raw) {\n  return raw.trim()\n}\n",
+    "main.ts": "import { clean } from \"./util\"\nconst email = clean(process.argv[2])\n",
+};
+
+test("resolveImported: a name the file imports gives its declaration in the other file", async () => {
+    const { graph, done } = await graphOf(IMPORTS);
+    expect(resolveTarget(graph, "main.ts:clean")).toEqual([]);
+    const found = resolveImported(graph, "main.ts:clean");
+    expect(found.map(({ node, local }) => `${where(graph, node)}:${node.name} as ${local}`)).toEqual(["util.ts:1:clean as clean"]);
+    await done();
+});
+
+test("resolveImported: a name the file declares, doesn't import, or a line gives nothing", async () => {
+    const { graph, done } = await graphOf(IMPORTS);
+    expect(resolveImported(graph, "util.ts:clean")).toEqual([]);
+    expect(resolveImported(graph, "main.ts:trim")).toEqual([]);
+    expect(resolveImported(graph, "main.ts:1")).toEqual([]);
+    await done();
+});
 
 test("addressProblem: a bare name is refused, any address with a file is not", () => {
     expect(addressProblem("res")).toContain("names no file");
