@@ -15,6 +15,14 @@
  * and code just after a rare piece the question writes counts as near it (the
  * arguments after `loadPublicShare(`, the handler after "documents.update").
  *
+ * Words meet across spellings: one word family, at a discount ("validation"
+ * for `validator`), two words of a name written as one ("gitlab" for
+ * `GitLab`), and initials the code uses as a word ("static site generation"
+ * for `ssg`). A short word stands for a longer one when it leaves out three
+ * letters or more, or a word ending (`res` for "result", `parse` for
+ * "parsed"), not otherwise (`stat` isn't "static"). And "the result of the
+ * `validationFunc` call" starts at the value set from that call.
+ *
  * Decided on 2026-12-22: the same command as an address; a single word is a
  * one-word question; the first match is traced only when it is clearly ahead
  * of the second (twice its score).
@@ -22,7 +30,10 @@
  * Checked offline with bench/find-starts.ts: the right start was in the top 5
  * for 12 of the 15 deep and hard bench questions, and first for 10 — with
  * these rules written with those questions in view, so new questions are the
- * real test.
+ * real test. On 32 a fresh model wrote later, held out from every rule here,
+ * it was in the top 5 for 16 of 17 that name the value, but only 3 of 15 that
+ * describe it in other words ("the digest function" for `generator`): words
+ * that never appear in the code can't be matched.
  */
 import { readFileSync } from "fs";
 import { basename, relative } from "path";
@@ -76,6 +87,8 @@ const WEIGHT = {
     fileWord: 0.5,
     /** A short code word that starts a question word: `res` for "result". */
     abbreviation: 0.6,
+    /** A word of the same family as a question word: `validator` for "validation". */
+    family: 0.6,
     /** A word of a line's code: lines have more words than names, so each counts less. */
     line: 0.6,
     /** Right after a rare piece of code the question writes: this share of what having it on the
@@ -101,6 +114,25 @@ const BONUS = {
     caught: 0.4,
 };
 
+/**
+ * A short word in code stands for a longer one when it leaves out at least
+ * this many letters: `res` for "result", `auth` for "authorization". A word a
+ * letter or two short of another is usually a word of its own: `stat` isn't
+ * "static", `use` isn't "user". Unless what's left makes another form of the
+ * same word (`parse` for "parsed", `load` for "loader"); and `SHORT_FORMS` are
+ * so common in code that they count though they leave out fewer.
+ */
+const ABBREVIATION_DROPS = 3;
+const SHORT_FORMS = new Set(["err", "val", "conf"]);
+const INFLECTED = /^(?:s|es|ed|er)$/;
+
+/** `word` in code stands for `long` in the question: see `ABBREVIATION_DROPS`. */
+function shortens(word: string, long: string): boolean {
+    if (long.length <= word.length || !long.startsWith(word)) return false;
+    const rest = long.slice(word.length);
+    return rest.length >= ABBREVIATION_DROPS || SHORT_FORMS.has(word) || INFLECTED.test(rest) || (rest === "d" && word.endsWith("e"));
+}
+
 /** How far after a rare piece of code the question writes a line still counts as near it. */
 const NEAR_LINES = 30;
 /** Code the question writes counts as a place when at most 1 flow line in this many carries it, or `NEAR_FEW` lines. */
@@ -123,15 +155,52 @@ function stem(word: string): string {
     return word;
 }
 
-/** `authorizationHeader` → authorization, header; `OIDC_AUTH_URI` → oidc, auth, uri. */
-export function wordsOf(text: string): string[] {
+/**
+ * A verb, its noun and its doer: "validation", `validator` and `validate` are
+ * one family, as are "authorization" and `authorize`. The longer endings come
+ * first: "verification" is a -fy word, not an -ate one. Tenses aren't
+ * joined, as for every other verb. Kin match at a discount and keep their own
+ * rarity, so a rare "authorization" isn't drowned by an everywhere `authorize`.
+ */
+const FAMILIES: [RegExp, string][] = [
+    [/^(\w{2,})(?:ification|ifier)$/, "$1ify"],
+    [/^(\w{2,})(?:ization|izer)$/, "$1ize"],
+    [/^(\w{3,})(?:ation|ator)$/, "$1ate"],
+];
+
+/** A word's family: "validation" and `validator` → validate. */
+export function familyOf(word: string): string {
+    for (const [ending, to] of FAMILIES) if (ending.test(word)) return word.replace(ending, to);
+    return word;
+}
+
+/** The words of a name: `GitLabConnectDialog` → git, lab, connect, dialog. */
+function partsOf(text: string): string[] {
     return text
         .replace(/([a-z\d])([A-Z])/g, "$1 $2")
         .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
         .toLowerCase()
         .split(/[^a-z\d]+/)
-        .filter((word) => word.length > 1)
-        .map(stem);
+        .filter(Boolean);
+}
+
+/** `authorizationHeader` → authorization, header; `OIDC_AUTH_URI` → oidc, auth, uri. */
+export function wordsOf(text: string): string[] {
+    return partsOf(text).filter((word) => word.length > 1).map(stem);
+}
+
+/**
+ * Two words of a name that prose writes as one: "gitlab" for `GitLab`,
+ * "oauth" for `OAuthClient`, "websocket" for `WebSocket`. Within one name
+ * only, never across the parts of a path.
+ */
+export function joinedOf(text: string): string[] {
+    const joined: string[] = [];
+    for (const name of text.split(/[^A-Za-z\d]+/)) {
+        const parts = partsOf(name);
+        for (let i = 0; i + 1 < parts.length; i++) joined.push(stem(`${parts[i]}${parts[i + 1]}`));
+    }
+    return joined;
 }
 
 /** English words that say nothing about the code. */
@@ -186,16 +255,22 @@ export type ParsedQuestion = {
     soft: Set<string>;
     /** It is about something thrown, which lands in a `catch`. */
     throws: boolean;
+    /** Initials of runs of three or four words, which code may use as a word: `ssg` for "static site generation". */
+    initials: string[];
+    /** Names whose call's result it asks about: `validationFunc` in "the result of the `validationFunc` call". */
+    results: Set<string>;
 };
 
 /**
  * Where a value ends, said in the question: "flows to X", "goes into X",
- * "becomes X", "is returned to X", up to the next clause or preposition. Not
- * "passed to X", which says where the value is.
+ * "becomes X", "is returned to X", "is sent to X", up to the next clause or
+ * preposition. Not "passed to X" or a bare "sent to X", which say where the
+ * value is: "the `clientSecret` sent to `gitlab.connect`". A dot inside code
+ * (`gitlab.connect`) doesn't end the clause.
  */
 const DESTINATION = new RegExp(
-    String.raw`\b(?:(?:goes|go|flows?|ends?\s+up|(?:is\s+)?returned|returns|(?:is\s+)?sent)\s+(?:to|into|in|at)|becomes?|reaches?)\b` +
-    String.raw`[^,;.?!]*?(?=\s+(?:in|of|from|on|inside|within|via|through|for|when|while|before|after)\b|[,;.?!]|$)`,
+    String.raw`\b(?:(?:goes|go|flows?|ends?\s+up|(?:is\s+)?returned|returns|(?:is|are|gets?|got|being|was|were)\s+sent|['’]s\s+sent)\s+(?:to|into|in|at)|becomes?|reaches?)\b` +
+    String.raw`(?:[^,;.?!]|\.(?=\S))*?(?=\s+(?:in|of|from|on|inside|within|via|through|for|when|while|before|after)\b|[,;?!]|\.(?!\S)|$)`,
     "gi",
 );
 
@@ -262,10 +337,57 @@ export function parseQuestion(text: string, project: string[] = [], direction: D
     for (const piece of code) for (const word of wordsOf(piece)) words.add(word);
     const names = new Set(code.map((piece) => piece.replace(/^this\./, "").split(".").pop()!.replace(/^#/, "")).filter(Boolean));
 
+    // Three or four words in a row, none short or empty: their initials may be
+    // a word in the code. Matching keeps only those the code uses.
+    const initials = new Set<string>();
+    for (const clause of prose.split(/[,;:.?!()]+/)) {
+        const run = clause.toLowerCase().split(/[^a-z\d]+/).filter(Boolean);
+        for (let size = 3; size <= 4; size++) {
+            for (let i = 0; i + size <= run.length; i++) {
+                const span = run.slice(i, i + size);
+                if (span.some((word) => word.length < 3 || STOP.has(stem(word)))) continue;
+                initials.add(span.map((word) => word[0]).join(""));
+            }
+        }
+    }
+
+    const asked = until === -1 ? text : text.slice(0, until);
     return {
         words, code, names, paths, addresses, places, soft,
-        throws: /\b(throws?|thrown|catch|caught)\b/i.test(until === -1 ? text : text.slice(0, until)),
+        throws: /\b(throws?|thrown|catch|caught)\b/i.test(asked),
+        initials: [...initials],
+        results: resultsAsked(asked, names),
     };
+}
+
+/** A token as the name it writes: `'validationFunc'` → validationFunc, `this.load()` → load. */
+const nameIn = (token: string) =>
+    token.replace(/^[`'"(]+|[`'".,;:!?)]+$/g, "").replace(/['’]s$/, "").replace(/\(\)$/, "").replace(/^this\./, "").split(".").pop()!.replace(/^#/, "");
+
+/**
+ * Code the question writes whose call's result it asks about: "the result of
+ * the user's `validationFunc` call", "the value returned by `load`", "what
+ * `post` returns", "`fetch`'s output". Up to three words may come between.
+ */
+function resultsAsked(text: string, names: Set<string>): Set<string> {
+    const results = new Set<string>();
+    const before = /\b(?:(?:results?|return(?:ed)?\s+values?|outputs?)\s+of|(?:values?\s+)?returned\s+(?:by|from))\s+/gi;
+    for (const match of text.matchAll(before)) {
+        for (const token of text.slice(match.index! + match[0].length).split(/\s+/).slice(0, 4)) {
+            const name = nameIn(token);
+            if (names.has(name)) {
+                results.add(name);
+                break;
+            }
+            if (/[,;:.?!]$/.test(token)) break;
+        }
+    }
+    const after = /(\S+?)(?:\s+call)?(?:\s+returns\b|['’]s\s+(?:results?|return\s+values?|outputs?)\b)/gi;
+    for (const match of text.matchAll(after)) {
+        const name = nameIn(match[1]!);
+        if (names.has(name)) results.add(name);
+    }
+    return results;
 }
 
 /* ------------------------------------------------------------- the graph */
@@ -292,6 +414,8 @@ type Prepared = {
     around: Map<string, GraphNode | null>;
     byStart: Map<string, GraphNode>;
     functionsIn: Map<string, GraphNode[]>;
+    /** `file:line` → the values declared there. */
+    declaredOn: Map<string, GraphNode[]>;
 };
 
 const preparedFor = new WeakMap<Graph, Map<boolean, Prepared>>();
@@ -319,9 +443,12 @@ function prepare(graph: Graph, tests: boolean): Prepared {
     const nameWords = new Map<string, string[]>();
     const nameCount = new Map<string, number>();
     const nameDf = new Map<string, number>();
+    const declaredOn = new Map<string, GraphNode[]>();
     for (const node of pool) {
-        const words = [...new Set(wordsOf(node.name))];
+        const words = [...new Set([...wordsOf(node.name), ...joinedOf(node.name)])];
         nameWords.set(node.id, words);
+        const key = `${node.file}:${node.line}`;
+        declaredOn.set(key, [...(declaredOn.get(key) ?? []), node]);
         nameCount.set(node.name, (nameCount.get(node.name) ?? 0) + 1);
         count(nameDf, words);
     }
@@ -344,7 +471,8 @@ function prepare(graph: Graph, tests: boolean): Prepared {
     const fileDf = new Map<string, number>();
     const byBasename = new Map<string, string[]>();
     for (const file of new Set([...pool.map((node) => node.file), ...lines.map((line) => line.file)])) {
-        const words = [...new Set(wordsOf(relative(graph.root, file).replace(/\.[cm]?[jt]sx?$/, "")))];
+        const path = relative(graph.root, file).replace(/\.[cm]?[jt]sx?$/, "");
+        const words = [...new Set([...wordsOf(path), ...joinedOf(path)])];
         fileWords.set(file, words);
         count(fileDf, words);
         const name = basename(file).replace(/\.[cm]?[jt]sx?$/, "");
@@ -362,7 +490,7 @@ function prepare(graph: Graph, tests: boolean): Prepared {
 
     const prepared: Prepared = {
         pool, nameWords, nameCount, nameDf, lines, lineDf, fileWords, fileDf,
-        files: fileWords.size, byBasename, around: new Map(), byStart, functionsIn,
+        files: fileWords.size, byBasename, around: new Map(), byStart, functionsIn, declaredOn,
     };
     byTests.set(tests, prepared);
     return prepared;
@@ -410,12 +538,26 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
     /** The most one word of a name can count here: what `BONUS` is measured in. */
     const unit = rarity(0, values);
 
+    // Initials the code uses as a word count as one: "static site generation" → `ssg`.
+    for (const word of asked.initials) {
+        if (prepared.nameDf.has(word) || prepared.fileDf.has(word)) asked.words.add(word);
+    }
+
     // `res` for "result", `auth` for "authorization": code shortens what prose spells out.
     const longer = new Map<string, string | undefined>();
     const abbreviates = (word: string): string | undefined => {
         if (word.length < 3 || asked.words.has(word)) return undefined;
-        if (!longer.has(word)) longer.set(word, [...asked.words].find((long) => long.length > word.length && long.startsWith(word)));
+        if (!longer.has(word)) longer.set(word, [...asked.words].find((long) => shortens(word, long)));
         return longer.get(word);
+    };
+
+    // `validator` for "validation": the question word of the same family, if another spelling.
+    const families = new Map<string, string>();
+    for (const word of asked.words) if (!families.has(familyOf(word))) families.set(familyOf(word), word);
+    const kin = (word: string): string | undefined => {
+        if (asked.words.has(word)) return undefined;
+        const other = families.get(familyOf(word));
+        return other !== undefined && other !== word ? other : undefined;
     };
 
     const rel = (file: string) => relative(graph.root, file);
@@ -438,7 +580,10 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
         if (named > 0 && named === BONUS.namedFile * unit) matched.push("the file named");
         else if (named > 0) matched.push("the folder named");
         let words = 0;
-        for (const word of prepared.fileWords.get(file) ?? []) if (asked.words.has(word)) words += WEIGHT.fileWord * ofFile(word);
+        for (const word of prepared.fileWords.get(file) ?? []) {
+            if (asked.words.has(word)) words += WEIGHT.fileWord * ofFile(word);
+            else if (kin(word)) words += WEIGHT.fileWord * WEIGHT.family * ofFile(word);
+        }
         return named + words;
     };
 
@@ -454,7 +599,7 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
     const named = (node: GraphNode) => {
         if (asked.names.has(node.name)) return true;
         const words = wordsOf(node.name);
-        const hits = words.filter((word) => asked.words.has(word) || abbreviates(word)).length;
+        const hits = words.filter((word) => asked.words.has(word) || kin(word) || abbreviates(word)).length;
         return hits > 0 && hits * 2 >= words.length;
     };
 
@@ -469,6 +614,12 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
             if (asked.words.has(word)) {
                 score += ofName(word);
                 matched.push(word);
+                continue;
+            }
+            const kinWord = kin(word);
+            if (kinWord) {
+                score += WEIGHT.family * ofName(word);
+                matched.push(`${word}~${kinWord}`);
                 continue;
             }
             const long = abbreviates(word);
@@ -504,7 +655,11 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
         const around = aroundOf(prepared, index, node);
         if (around) {
             let inside = 0;
-            for (const word of wordsOf(around.name)) if (asked.words.has(word) && !matched.includes(word)) inside += WEIGHT.context * ofName(word);
+            for (const word of new Set([...wordsOf(around.name), ...joinedOf(around.name)])) {
+                if (matched.includes(word)) continue;
+                if (asked.words.has(word)) inside += WEIGHT.context * ofName(word);
+                else if (kin(word)) inside += WEIGHT.context * WEIGHT.family * ofName(word);
+            }
             if (asked.names.has(around.name)) inside += WEIGHT.context * rarity(prepared.nameCount.get(around.name) ?? 0, values);
             if (inside > 0) {
                 score += inside;
@@ -591,6 +746,49 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
             if (inherited <= start.score) continue;
             start.score = inherited;
             if (!start.matched.includes(`in ${container.node!.name}`)) start.matched.push(`in ${container.node!.name}`);
+        }
+    }
+
+    // "The result of the `validationFunc` call" means the value set from
+    // `validationFunc(…)`, not the parameter that holds the function: it counts
+    // the call's match, and a share of it again, on top of its own. Only for a
+    // call through a value that holds a function, or one the code doesn't
+    // declare: a declared function's own trace already follows what it
+    // returns, to every caller. A call made in more than a few places counts
+    // only inside something the question names, since it isn't clear which.
+    for (const name of asked.results) {
+        const call = new RegExp(`(^|[^\\w$])${escape(name)}\\s*(?:<[^<>()]*>)?\\s*\\(`);
+        const sites = new Map<string, { file: string; line: number }>();
+        for (const line of prepared.lines) if (call.test(bareCode(line.code))) sites.set(`${line.file}:${line.line}`, line);
+        const callees = found.filter((start) => start.node?.name === name);
+        for (const file of new Set(callees.map((start) => start.file))) {
+            (sourceOf(file) ?? []).forEach((text, i) => {
+                if (call.test(bareCode(text))) sites.set(`${file}:${i + 1}`, { file, line: i + 1 });
+            });
+        }
+        const sameName = prepared.pool.filter((node) => node.name === name);
+        const declared = sameName.some((node) => node.kind === "function");
+        const exact = rarity(prepared.nameCount.get(name) ?? 0, values);
+        const callee = Math.max(exact, ...callees.map((start) => start.score));
+        const label = `set from \`${name}()\``;
+        for (const [site, { file, line }] of sites) {
+            const holder = sameName.some((node) => node.kind !== "function" && node.file === file && node.line <= line);
+            if (declared && !holder) continue;
+            for (const node of prepared.declaredOn.get(site) ?? []) {
+                if (node.name === name || !flows(node)) continue;
+                const around = aroundOf(prepared, index, node);
+                if (sites.size > NEAR_FEW && !(around && named(around))) continue;
+                const score = callee + (own.get(node.id) ?? 0) + WEIGHT.context * exact;
+                const known = valueOf.get(node.id);
+                if (known) {
+                    known.score = Math.max(known.score, score);
+                    if (!known.matched.includes(label)) known.matched.push(label);
+                    continue;
+                }
+                const start: Start = { node, file: node.file, line: node.line, score, matched: [label], container: around };
+                found.push(start);
+                valueOf.set(node.id, start);
+            }
         }
     }
 
