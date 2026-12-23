@@ -6,9 +6,10 @@
  */
 import {
     DEFAULT_DEPTH, DEFAULT_MAX, indexGraph,
-    type Direction, type Graph, type GraphNode, type TraceResult,
+    type Direction, type Graph, type GraphEdge, type GraphNode, type TraceResult,
 } from "./graph";
-import { addressProblem, matchList, nearestNamed, resolveImported, resolveLine, resolveTarget, where } from "./address";
+import { matchList, nearestNamed, resolveImported, resolveLine, resolveTarget, where } from "./address";
+import { ask, formatStarts, isQuestion, startAddress } from "./ask";
 import { traverse } from "./traverse";
 import { formatTrace } from "./plain";
 import { buildView } from "./view";
@@ -21,12 +22,17 @@ const USAGE =
     "\n" +
     "Usage: vena-trace <target> [graph.json] [--back] [--strict] [--depth N] [--max N]\n" +
     "                  [--plain | --pretty] [--tests] [--open | --html FILE] [--values]\n" +
-    "  <target>      what to trace, always with its file: file:line:name\n" +
+    "  <target>      what to trace: an address with its file, file:line:name\n" +
     "                (`compose.ts:38:res`), file:name (`compose.ts:res`) or\n" +
     "                file:line (`compose.ts:38`). Ambiguous input lists the matches\n" +
     "                with addresses you can paste back. A name the file imports\n" +
     "                traces the declaration it comes from. A line that declares\n" +
     "                nothing traces the flow through that line.\n" +
+    "                Or a question in plain words, in quotes: name the starting\n" +
+    "                value and where it is, not where it goes (\"the 'amount'\n" +
+    "                argument of 'Invoice.charge'\"). Lists the values and lines\n" +
+    "                that match best, and traces the first when it is clearly\n" +
+    "                ahead. A single word is a one-word question.\n" +
     "  [graph.json]  graph to read (default: ./graph.json, written by `vena`)\n" +
     "  --back        where did this value come from? (default: where does it go?)\n" +
     "  --strict      proven edges only — drop flow assumed through unresolved calls\n" +
@@ -160,6 +166,50 @@ function openInBrowser(path: string): void {
     Bun.spawn(command, { stdout: "ignore", stderr: "ignore" }).unref();
 }
 
+/**
+ * A line that declares nothing: what flows through it, and the values to
+ * trace from — where it sends them, or going back, what it reads.
+ */
+function lineStarts(
+    graph: Graph, address: string, line: { through: GraphEdge[]; used: GraphNode[] }, backward: boolean, strict: boolean,
+): { header: string[]; from: GraphNode[] } {
+    if (line.through.length === 0) {
+        return { header: [`vena-trace: nothing is declared on ${address} and nothing flows through it; tracing the values it reads:`], from: line.used };
+    }
+    const byId = new Map(graph.nodes.map((node) => [node.id, node]));
+    const through = strict ? line.through.filter((edge) => !edge.inferred) : line.through;
+    const header = [`vena-trace: nothing is declared on ${address}; it carries ${through.length} flow(s):`];
+    for (const edge of through) {
+        const source = byId.get(edge.source)!;
+        const dest = byId.get(edge.target)!;
+        header.push(`  ${source.name} (${where(graph, source)}) -> ${dest.name} (${where(graph, dest)})${edge.inferred ? " ~inferred" : ""}`);
+    }
+    // Forward from where the line sends values; backward from what it reads.
+    const from = [...new Map(through.map((edge) => {
+        const node = byId.get(backward ? edge.source : edge.target)!;
+        return [node.id, node] as const;
+    })).values()];
+    return { header, from };
+}
+
+/** Agents' tools cut long output (Claude Code at about 30 KB); a question's answer stops well before. */
+const ASK_MAX_CHARS = 20_000;
+
+/** The lines up to `ASK_MAX_CHARS`, then how to get the rest. */
+function capped(lines: string[], rerun: string): string[] {
+    const kept: string[] = [];
+    let size = 0;
+    for (const line of lines) {
+        if (size + line.length + 1 > ASK_MAX_CHARS) {
+            kept.push(`vena-trace: cut here to stay short. For the whole trace: ${rerun}`);
+            break;
+        }
+        kept.push(line);
+        size += line.length + 1;
+    }
+    return kept;
+}
+
 async function main(): Promise<void> {
     // Before parseArgs, so help is a success rather than an "unknown option"
     // error on stderr with exit 1.
@@ -184,12 +234,6 @@ async function main(): Promise<void> {
         process.exit(1);
     }
 
-    const problem = addressProblem(target);
-    if (problem) {
-        console.error(`vena-trace: ${problem}`);
-        process.exit(1);
-    }
-
     const file = Bun.file(graphPath);
     if (!(await file.exists())) {
         console.error(`vena-trace: no graph at ${graphPath} — run \`vena\` first`);
@@ -203,7 +247,9 @@ async function main(): Promise<void> {
         process.exit(1);
     }
 
-    const starts = resolveTarget(graph, target);
+    // Anything that isn't an address — it has a space, or names no file — is a question.
+    const question = isQuestion(target);
+    const starts = question ? [] : resolveTarget(graph, target);
     const index = indexGraph(graph);
     // A person at a terminal gets the readable layout; anything reading a pipe
     // (an agent, a script) gets the plain one it was built against.
@@ -290,6 +336,46 @@ async function main(): Promise<void> {
         }
         : undefined;
 
+    // A question in plain words: the best starts, and the first traced when it
+    // is clearly ahead. Otherwise the list alone, so a wrong guess isn't traced.
+    if (question) {
+        const asked = ask(graph, index, target, { direction: args.direction, tests: args.tests });
+        if (asked.starts.length === 0) {
+            console.log(`vena-trace: nothing in ${graphPath} matches "${target}". Use words, names or strings from the code, or an address: file:line:name, file:name, file:line, or global:process for a global such as process.env.`);
+            process.exit(1);
+        }
+        const flags = [...(args.direction === "backward" ? ["--back"] : []), ...(args.strict ? ["--strict"] : [])];
+        const out = formatStarts(graph, target, asked, { graphPath, flags });
+        if (!asked.clear) {
+            out.push("", "vena-trace: no clear best match, so nothing is traced yet. Run the command under the one you mean before reading code: its trace follows the value across files.");
+            for (const line of out) console.log(line);
+            return;
+        }
+        const best = asked.starts[0]!;
+        const address = startAddress(graph, best);
+        out.push("", "vena-trace: tracing 1, the clear best match. To trace another, run the command under it.");
+        let from = best.node ? [best.node] : [];
+        if (!best.node) {
+            const line = resolveLine(graph, address);
+            if (line) {
+                const carried = lineStarts(graph, address, line, args.direction === "backward", args.strict);
+                out.push(...carried.header);
+                from = carried.from;
+            }
+        }
+        if (page && from[0]) {
+            for (const line of out) console.log(line);
+            await page(traverse(graph, index, from[0], options), `${where(graph, from[0])}:${from[0].name}`);
+            return;
+        }
+        for (const start of from) {
+            const result = traverse(graph, index, start, options);
+            out.push("", ...(pretty ? await render(result) : formatTrace(graph, result, { concise: true })));
+        }
+        for (const line of capped(out, ["vena-trace", address, graphPath, ...flags].join(" "))) console.log(line);
+        return;
+    }
+
     // A name the file imports rather than declares: trace the declaration it
     // comes from. Several (a file spec matching more than one file) list below.
     if (starts.length === 0) {
@@ -318,26 +404,8 @@ async function main(): Promise<void> {
             console.log(`vena-trace: nothing matching ${target} in ${graphPath}`);
             process.exit(1);
         }
-        const byId = new Map(graph.nodes.map((node) => [node.id, node]));
-        const backward = args.direction === "backward";
-        let from: GraphNode[];
-        if (line.through.length > 0) {
-            const through = args.strict ? line.through.filter((edge) => !edge.inferred) : line.through;
-            console.log(`vena-trace: nothing is declared on ${target}; it carries ${through.length} flow(s):`);
-            for (const edge of through) {
-                const source = byId.get(edge.source)!;
-                const dest = byId.get(edge.target)!;
-                console.log(`  ${source.name} (${where(graph, source)}) -> ${dest.name} (${where(graph, dest)})${edge.inferred ? " ~inferred" : ""}`);
-            }
-            // Forward from where the line sends values; backward from what it reads.
-            from = [...new Map(through.map((edge) => {
-                const node = byId.get(backward ? edge.source : edge.target)!;
-                return [node.id, node] as const;
-            })).values()];
-        } else {
-            console.log(`vena-trace: nothing is declared on ${target} and nothing flows through it; tracing the values it reads:`);
-            from = line.used;
-        }
+        const { header, from } = lineStarts(graph, target, line, args.direction === "backward", args.strict);
+        for (const text of header) console.log(text);
         if (page && from[0]) {
             if (from.length > 1) console.log(`vena-trace: showing the first; the page shows one trace at a time.`);
             await page(traverse(graph, index, from[0], options), `${where(graph, from[0])}:${from[0].name}`);
