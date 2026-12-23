@@ -1,0 +1,18 @@
+{
+  "_note": "Where each question without a `target` starts: the value (or line) the question is about, any one of those listed. Drafted by Claude from the answer keys and the code on 2026-12-22; not yet checked by hand. Used by find-starts.ts.",
+  "deep-outline-model-save": ["app/models/base/Model.ts:169"],
+  "deep-hono-request-object": ["src/hono-base.ts:502"],
+  "deep-outline-oidc-auth-uri": ["plugins/oidc/server/env.ts:50"],
+  "deep-outline-json-patch-operation": ["shared/utils/rfc6902/index.ts:32", "shared/utils/rfc6902/index.ts:33"],
+  "deep-hono-route-handler": ["src/hono-base.ts:148"],
+  "outline-update-text-forward": ["server/routes/api/documents/documents.ts:1442", "server/routes/api/documents/documents.ts:1443"],
+  "outline-input-body-back": ["server/routes/api/documents/documents.ts:1442", "server/routes/api/documents/documents.ts:1443", "server/middlewares/validate.ts:9"],
+  "outline-bearer-token-forward": ["server/middlewares/authentication.ts:115", "server/middlewares/authentication.ts:116", "server/middlewares/authentication.ts:120", "server/middlewares/authentication.ts:124"],
+  "outline-auth-user-back": ["server/middlewares/authentication.ts:62", "server/middlewares/authentication.ts:63"],
+  "outline-api-client-post-forward": ["app/utils/ApiClient.ts:429"],
+  "outline-request-timeout-uses": ["server/env.ts:342"],
+  "outline-share-task-ids-back": ["server/queues/tasks/ShareSubscriptionNotificationsTask.ts:106", "server/queues/tasks/ShareSubscriptionNotificationsTask.ts:107"],
+  "outline-editor-version-header": ["server/routes/api/middlewares/editor.ts:13", "server/routes/api/templates/templates.ts:30", "server/routes/api/documents/documents.ts:1449", "server/routes/api/documents/documents.ts:1839"],
+  "hono-validator-result-forward": ["src/validator/validator.ts:163"],
+  "hono-handler-error-forward": ["src/compose.ts:52"]
+}
