@@ -7,7 +7,7 @@ import { rm } from 'fs/promises';
 import { join, relative } from 'path';
 import { analyse } from '../../scripts/analyse';
 import { indexGraph, type Graph, type GraphIndex, type GraphNode } from '../../scripts/query';
-import { ask, isClear, isQuestion, parseQuestion, rankStarts, wordsOf, type Start } from '../../scripts/query/ask';
+import { ask, familyOf, isClear, isQuestion, joinedOf, parseQuestion, rankStarts, wordsOf, type Start } from '../../scripts/query/ask';
 import { fixtureDir } from './helpers';
 
 const FILES: Record<string, string> = {
@@ -110,6 +110,86 @@ const FILES: Record<string, string> = {
         "export const EDITOR_VERSION = \"1\"",                       // 1
         "export const copyVersion = EDITOR_VERSION",                 // 2
     ].join("\n"),
+    // A word family: "validation" in a question, `validator` in the code.
+    "src/validator.ts": [
+        "export function validator(input) {",                        // 1
+        "  const checked = input",                                   // 2
+        "  return checked",                                          // 3
+        "}",                                                         // 4
+    ].join("\n"),
+    // "The result of the `validationFunc` call" is `res`, not the function.
+    "src/runCheck.ts": [
+        "export function runCheck(target, validationFunc) {",        // 1
+        "  register(validationFunc)",                                // 2
+        "  const res = validationFunc(target)",                      // 3
+        "  return keepIt(res)",                                      // 4
+        "}",                                                         // 5
+        "function keepIt(kept) {",                                   // 6
+        "  return kept",                                             // 7
+        "}",                                                         // 8
+        "function register(fn) {",                                   // 9
+        "  return fn",                                               // 10
+        "}",                                                         // 11
+        "export function loadAll() {",                               // 12
+        "  return [1]",                                              // 13
+        "}",                                                         // 14
+        "export function useAll() {",                                // 15
+        "  const items = loadAll()",                                 // 16
+        "  return keepIt(items)",                                    // 17
+        "}",                                                         // 18
+    ].join("\n"),
+    // "gitlab" in a question, `GitLab` in the code; Gitea's twin must lose.
+    "plugins/sync/GitLabClient.ts": [
+        "export function connectGitLab(clientSecret) {",             // 1
+        "  const secret = clientSecret",                             // 2
+        "  return secret",                                           // 3
+        "}",                                                         // 4
+    ].join("\n"),
+    "plugins/sync/GiteaClient.ts": [
+        "export function connectGitea(clientSecret) {",              // 1
+        "  const secret = clientSecret",                             // 2
+        "  return secret",                                           // 3
+        "}",                                                         // 4
+    ].join("\n"),
+    // "static site generation" in a question, `ssg` in the code; the same value elsewhere must lose.
+    "src/helper/ssg/ssg.ts": [
+        "export function toSSG(dir) {",                              // 1
+        "  const outputDir = dir",                                   // 2
+        "  return save(outputDir)",                                  // 3
+        "}",                                                         // 4
+        "function save(path) {",                                     // 5
+        "  return path",                                             // 6
+        "}",                                                         // 7
+    ].join("\n"),
+    "src/build.ts": [
+        "export function build(dir) {",                              // 1
+        "  const outputDir = dir",                                   // 2
+        "  return write(outputDir)",                                 // 3
+        "}",                                                         // 4
+        "function write(target) {",                                  // 5
+        "  return target",                                           // 6
+        "}",                                                         // 7
+    ].join("\n"),
+    // `parse` is another form of "parsed"; `use` (of `useParse`) is not short for "user".
+    "src/parser.ts": [
+        "export function parse(text) {",                             // 1
+        "  const parts = text",                                      // 2
+        "  return parts",                                            // 3
+        "}",                                                         // 4
+        "export function useParse(raw) {",                           // 5
+        "  return parse(raw)",                                       // 6
+        "}",                                                         // 7
+    ].join("\n"),
+    // `stat` is a word of its own, not short for "static".
+    "src/files.ts": [
+        "export function isDir(path) {",                             // 1
+        "  const stat = path",                                       // 2
+        "  return probe(stat)",                                      // 3
+        "}",                                                         // 4
+        "function probe(entry) {",                                   // 5
+        "  return entry",                                            // 6
+        "}",                                                         // 7
+    ].join("\n"),
 };
 
 let dir = "";
@@ -147,6 +227,19 @@ test("wordsOf: camelCase, CONSTANT_CASE and kebab-case split into words, plurals
     expect(wordsOf("headers")).toEqual(["header"]);
 });
 
+test("familyOf: a verb, its noun and its doer are one family; tenses and short stems are their own", () => {
+    for (const word of ["validation", "validator", "validate"]) expect(familyOf(word)).toBe("validate");
+    for (const word of ["authorization", "authorizer", "authorize"]) expect(familyOf(word)).toBe("authorize");
+    for (const word of ["verification", "verifier", "verify"]) expect(familyOf(word)).toBe("verify");
+    for (const word of ["updated", "updating", "station", "state"]) expect(familyOf(word)).toBe(word);
+});
+
+test("joinedOf: two words of one name written as one, never across a path", () => {
+    expect(joinedOf("GitLabConnectDialog")).toContain("gitlab");
+    expect(joinedOf("OAuthClient")).toContain("oauth");
+    expect(joinedOf("src/GitLab")).not.toContain("srcgit");
+});
+
 test("parseQuestion: code, names, files and addresses; what follows 'until' is left out", () => {
     const q = parseQuestion("In `ApiClient.post` (app/utils/ApiClient.ts), follow `data` until it reaches `fetchJSON`.");
     expect(q.code).toEqual(["ApiClient.post", "data"]);
@@ -171,6 +264,28 @@ test("parseQuestion: going forward, where the value ends is left out; going back
     expect(parseQuestion("the error goes to onError handler").words.has("handler")).toBe(false);
     expect(parseQuestion("Request passed to app.fetch").code).toContain("app.fetch");
     expect(parseQuestion("where do values that flow to sendMail come from", [], "backward").code).toContain("sendMail");
+});
+
+test("parseQuestion: a bare 'sent to X' says which value, 'is sent to X' where it goes; a dot in code ends no clause", () => {
+    const named = parseQuestion("Where does the clientSecret sent to gitlab.connect go?");
+    expect(named.words.has("gitlab")).toBe(true);
+    expect(named.code).toContain("gitlab.connect");
+    expect(parseQuestion("where does the token go after it is sent to the server").words.has("server")).toBe(false);
+    const dotted = parseQuestion("the error goes to app.onError in compose");
+    expect(dotted.code).toEqual([]);
+    expect(dotted.words.has("compose")).toBe(true);
+});
+
+test("parseQuestion: initials of three or four words in a row are kept as candidates", () => {
+    expect(parseQuestion("for static site generation, where does the output directory go").initials).toContain("ssg");
+});
+
+test("parseQuestion: 'the result of X' names X's call, not X", () => {
+    expect([...parseQuestion("the result of the user's 'validationFunc' call in 'validator'").results]).toEqual(["validationFunc"]);
+    expect(parseQuestion("the value returned by `load`").results.has("load")).toBe(true);
+    expect(parseQuestion("what `post` returns").results.has("post")).toBe(true);
+    expect(parseQuestion("the validation result goes to 'handler'").results.size).toBe(0);
+    expect(parseQuestion("where does 'validationFunc' go").results.size).toBe(0);
 });
 
 test("parseQuestion: a hyphenated string in plain words is code, and may name a file", () => {
@@ -249,6 +364,35 @@ test("rankStarts: a class named in the question names its file, and lines just a
 
 test("rankStarts: something thrown starts at the catch that receives it", () => {
     expect(first("when fn throws an error, where does the error go")).toBe("src/run.ts:4:err");
+});
+
+test("rankStarts: one word family meets across spellings: 'validation' finds what sits in `validator`", () => {
+    expect(first("where does the input of the validation go")).toBe("src/validator.ts:1:input");
+});
+
+test("rankStarts: 'gitlab' meets `GitLab`, so GitLab's value beats Gitea's twin", () => {
+    expect(first("where does the clientSecret for gitlab go")).toBe("plugins/sync/GitLabClient.ts:1:clientSecret");
+});
+
+test("rankStarts: initials the code uses as a word count: 'static site generation' finds `ssg`", () => {
+    expect(first("for static site generation, where does the output directory go")).toBe("src/helper/ssg/ssg.ts:2:outputDir");
+});
+
+test("rankStarts: a word a few letters short of another isn't its abbreviation, unless it is another form of it", () => {
+    const starts = rankStarts(graph, index, "for static site generation, where does the output directory go");
+    expect(starts.some((s) => s.matched.some((m) => m.startsWith("stat≈")))).toBe(false);
+    const parsed = rankStarts(graph, index, "where does the raw text of the user go after it is parsed");
+    expect(parsed.some((s) => s.matched.includes("parse≈parsed"))).toBe(true);
+    expect(parsed.some((s) => s.matched.includes("use≈user"))).toBe(false);
+});
+
+test("rankStarts: 'the result of the X call' starts at the value set from X(), not X", () => {
+    expect(first("the result of the 'validationFunc' call in 'runCheck'")).toBe("src/runCheck.ts:3:res");
+    expect(first("where does 'validationFunc' go")).toBe("src/runCheck.ts:1:validationFunc");
+});
+
+test("rankStarts: what a declared function returns starts at the function, whose trace reaches every caller", () => {
+    expect(first("where does the array returned by 'loadAll' go")).toBe("src/runCheck.ts:12:loadAll");
 });
 
 /* ------------------------------------------------------------ ask and CLI */
