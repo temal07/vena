@@ -7,7 +7,7 @@ import { rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { analyse } from '../../scripts/analyse';
 import { formatTrace, type Graph, indexGraph, resolveTarget, traverse } from '../../scripts/query';
-import { GRAPH, GRAPH_FN, GRAPH_INF, names, occ, oidcGraph, reached } from './helpers';
+import { GRAPH, GRAPH_FN, GRAPH_INF, names, occ, oidcGraph, reach, reached } from './helpers';
 
 /* -------------------------------------------------------------- traversal */
 
@@ -151,6 +151,43 @@ test("traverse: backward, a property read comes only from what was stored under 
     const intoU = reached(graph, "a.ts:3", "backward");
     expect(intoU).toContain("info@8");
     expect(intoU).not.toContain("auth@7");
+});
+
+// A function that hands back `{ a: x, b: … }`: its result holds x only under
+// `.a`. Reading `.b` of it, by `f(x).b`, by destructuring or through a
+// variable, used to reach x too.
+const MAKES = [
+    "function mk(x: number) { return { a: x, b: 2 } }",   // 1
+    "const secret = 1",                                    // 2
+    "const viaA = mk(secret).a",                           // 3
+    "const viaB = mk(secret).b",                           // 4
+    "const { a: pickA } = mk(secret)",                     // 5
+    "const { b: pickB } = mk(secret)",                     // 6
+    "const whole = mk(secret)",                            // 7
+    "const wholeA = whole.a",                              // 8
+    "const wholeB = whole.b",                              // 9
+].join("\n");
+
+test("traverse: a value returned under one property comes out only through that property", async () => {
+    const from = await reach(MAKES, "m.ts:2:secret", "forward");
+    expect(from).toEqual(expect.arrayContaining(["viaA@3", "pickA@5", "whole@7", "wholeA@8"]));
+    for (const wrong of ["viaB@4", "pickB@6", "wholeB@9"]) expect(from).not.toContain(wrong);
+});
+
+test("traverse: backward, a property of a result comes only from what was returned under it", async () => {
+    expect(await reach(MAKES, "m.ts:3:viaA", "backward")).toContain("secret@2");
+    expect(await reach(MAKES, "m.ts:6:pickB", "backward")).not.toContain("secret@2");
+    expect(await reach(MAKES, "m.ts:9:wholeB", "backward")).not.toContain("secret@2");
+    expect(await reach(MAKES, "m.ts:7:whole", "backward")).toContain("secret@2");
+});
+
+test("traverse: returned under different properties by different returns, it can come out through either", async () => {
+    const source = [
+        "function mk(x: number, f: boolean) { if (f) return { a: x }; return { b: x } }",
+        "const secret = 1",
+        "const out = mk(secret, true).b",
+    ].join("\n");
+    expect(await reach(source, "m.ts:2:secret", "forward")).toContain("out@3");
 });
 
 test("formatTrace: hops name the property", async () => {

@@ -18,7 +18,7 @@ export function strongerShape(a: FlowShape | undefined, b: FlowShape | undefined
 }
 
 /** How a read reaches the place it lands. See `flowHere`. */
-type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string };
+type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string; under?: string; wholeResult?: boolean };
 
 /**
  * The properties read in a row from the value at the top of `ancestors`,
@@ -75,6 +75,11 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
     let unwrapped: FlowShape | undefined;
     let wraps = 0;
     let inner: string | undefined;       // key under the object inside the outermost
+    // Standing on one call's whole result: its callee crossed, and nothing
+    // since but `await`, `!` and casts. `f(x).b` then reads `.b` of it.
+    let calls = 0;
+    let pure = false;
+    let resultFrom: string | undefined;
     const leaf = state.ancestors[state.ancestors.length - 1];
     const leafParent = state.ancestors[state.ancestors.length - 2];
     const leafGrand = state.ancestors[state.ancestors.length - 3];
@@ -86,6 +91,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
 
     const landing = (child: TSESTree.Node, final: FlowShape): Landing => {
         const out: Landing = { shape: final };
+        // The outermost object's property, whatever the shape: `{ a: f(x) }`
+        // still holds f's result under `.a`.
+        if (into !== undefined) out.under = into;
         if (final === "part" && from !== undefined) {
             out.from = from;
             if (fromPath !== undefined) out.fromPath = fromPath;
@@ -102,6 +110,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
             }
             if (inner !== undefined) out.inner = inner;
         }
+        if (final === "result") {
+            if (resultFrom !== undefined) out.from = resultFrom;
+        }
         if (final === "computed" || final === "result") out.change = [child.range[0], child.range[1]];
         return out;
     };
@@ -109,6 +120,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
     for (let i = state.ancestors.length - 1; i > 0; i--) {
         const child = state.ancestors[i]!;
         const parent = state.ancestors[i - 1]!;
+        const wasPure: boolean = pure;
+        // Anything that isn't a landing or one of the cases below ends it.
+        if (!(parent.type === "CallExpression" && parent.callee === child)) pure = false;
         switch (parent.type) {
             // Where flow lands: stop.
             case "CallExpression":
@@ -117,6 +131,8 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                     shape = strongerShape(shape, "result");
                     into = undefined;
                     unwrapped = undefined;
+                    calls++;
+                    pure = calls === 1;
                     break;
                 }
                 // `x.m()`'s receiver, walked straight from the call: the call
@@ -133,6 +149,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
             // declaration, so the declarator itself isn't on the stack.
             case "VariableDeclaration":
             case "VariableDeclarator":
+                // `const { b } = f(x)`: the declarator gets f's whole result.
+                if (wasPure && shape === "result") return { ...landing(child, shape), wholeResult: true };
+                return landing(child, shape);
             case "PropertyDefinition":
             case "ReturnStatement":
             case "ExportDefaultDeclaration":
@@ -149,6 +168,8 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
             case "TSSatisfiesExpression":
             case "TSTypeAssertion":
             case "ChainExpression":
+                pure = wasPure;
+                break;
             case "LogicalExpression":
                 break;
             case "ConditionalExpression":
@@ -164,6 +185,8 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                 // `x.m()` is the method's result; `x.p` is a part of x.
                 const grand = state.ancestors[i - 2];
                 const called = grand?.type === "CallExpression" && grand.callee === parent;
+                // `f(x).b`: one property of the result, not all of it.
+                if (wasPure && !called && !parent.computed) resultFrom = fieldNameOf(parent.property);
                 shape = strongerShape(shape, called ? "computed" : "part");
                 into = undefined;
                 unwrapped = undefined;
@@ -299,6 +322,13 @@ export function stampedFeed(target: Binding, start?: FlowShape): Feed | undefine
     // read sits in. Another property's name gets nothing; the same one gets
     // x as it was before it went in.
     const takes = state.declaratorKeys.get(target.start);
+    // `const { b } = f(x)`: b is `.b` of f's result.
+    if (takes !== undefined && land.wholeResult) {
+        fed.shape = "result";
+        fed.from = takes;
+        if (land.change) fed.change = land.change;
+        return fed;
+    }
     if (takes !== undefined && land.shape === "contained" && land.into !== undefined) {
         if (takes !== land.into) return undefined;
         if (land.unwrapped !== undefined) {
@@ -334,4 +364,13 @@ export function stampedFeed(target: Binding, start?: FlowShape): Feed | undefine
 export function stampedFeeds(targets: Binding[], start?: FlowShape): Feed[] | undefined {
     const out = targets.flatMap(t => stampedFeed(t, start) ?? []);
     return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Inside a `return`: the property of the returned object the read being walked
+ * is stored under (`return { a: x }` gives `a`), if it is one property of an
+ * object written right there.
+ */
+export function returnKeyHere(start?: FlowShape): string | undefined {
+    return state.inReturnStatement ? flowHere(start).under : undefined;
 }

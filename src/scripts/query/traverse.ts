@@ -183,9 +183,10 @@ export function traverse(
                     if (held !== undefined) {
                         // Another property read out: not ours.
                         if (o.from !== undefined && o.from !== held) continue;
-                        // Ours read out: the value itself. Stored again inside
-                        // something else: deeper than we track, so coarse.
-                        next = o.from === held || o.into !== undefined ? undefined : held;
+                        // Ours read out: the value itself. Stored again under
+                        // another property: it is somewhere inside that one,
+                        // which is as deep as we track.
+                        next = o.from === held ? undefined : o.into ?? held;
                     } else {
                         next = o.into;
                     }
@@ -299,7 +300,10 @@ export function traverse(
                     returned.direct === true;
                 if (!applies) continue;
                 const inCall = innermostCallTo(context, fn);
-                walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, held, { returned });
+                // `return { a: v }`: the result holds v under `.a` — and what
+                // was under a property of v, somewhere inside `.a`.
+                const nextHeld = returned.into ?? held;
+                walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, nextHeld, { returned });
             }
         } else if (node.kind === "function" && node.returns) {
             // Reached through a call's result: its returns are inside that call.
@@ -308,11 +312,15 @@ export function traverse(
             for (const returned of node.returns) {
                 const next = index.byId.get(`${returned.file}:${returned.start}`);
                 if (!next) continue;
+                // `return { a: v }`: v is where `.a` came from, not `.b`; asked
+                // about `.a` or the whole result, it is v itself.
+                if (returned.into !== undefined && held !== undefined && held !== returned.into) continue;
+                const nextHeld = returned.into !== undefined ? undefined : held;
                 // `return f(x)`: what came back is f's result at that call, so f
                 // is entered through it. `return v` (or an older graph): v itself.
                 const calls = returnedCalls(node, returned);
-                if (calls.size > 0) walk(next, depth + 1, "<- returns ", false, inner, undefined, calls, held, { returned });
-                if (calls.size === 0 || returned.direct || untold(returned)) walk(next, depth + 1, "<- returns ", false, inner, undefined, undefined, held, { returned });
+                if (calls.size > 0) walk(next, depth + 1, "<- returns ", false, inner, undefined, calls, nextHeld, { returned });
+                if (calls.size === 0 || returned.direct || untold(returned)) walk(next, depth + 1, "<- returns ", false, inner, undefined, undefined, nextHeld, { returned });
             }
         }
     }

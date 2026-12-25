@@ -7,7 +7,7 @@ import type { Binding, ParamSlot, Results, Scope } from "../../types";
 import { declareField, receiverOf, STORING_METHODS, thisFieldOf, throughWriteTarget, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf, makeBinding, placeholder } from "../scope";
-import { stampedFeeds } from "../shapes";
+import { stampedFeeds, returnKeyHere } from "../shapes";
 import { type CallSite, state } from "../state";
 import { trace } from "../trace-hook";
 import { feedOf, makeUse } from "../uses";
@@ -314,6 +314,8 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             // `file`. So it is built here and resolved with the call.
             const property = node.callee.property as TSESTree.Identifier;
             const use = makeUse(property);
+            const returnInto = returnKeyHere("result");
+            if (returnInto !== undefined) use.returnInto = returnInto;
             if (state.currentFeedTargets.length > 0) {
                 use.feeds = stampedFeeds(state.currentFeedTargets, "result");
             }

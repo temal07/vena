@@ -6,7 +6,7 @@ import type { Results, Scope } from "../../types";
 import { newedClassOf, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf } from "../scope";
-import { itemFeeds, stampedFeeds } from "../shapes";
+import { itemFeeds, stampedFeeds, returnKeyHere } from "../shapes";
 import { state } from "../state";
 import { trace } from "../trace-hook";
 import { makeUse } from "../uses";
@@ -15,6 +15,8 @@ import { collectPatternNames, walkVariables } from "../walk";
 export function visitIdentifier(node: TSESTree.Identifier, results: Results, stack: Scope[]): void {
     // create a use of the node
     const use = makeUse(node);
+    const returnInto = returnKeyHere();
+    if (returnInto !== undefined) use.returnInto = returnInto;
     // populate feeds from currentFeedTargets
     if (state.currentFeedTargets.length > 0) {
         // Inferred is set only when true, so a proven feed stays exactly the

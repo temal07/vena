@@ -158,6 +158,10 @@ export interface Binding {
      *  difference to keep a value inside the call it belongs to. */
     returns?: {
         name: string, file: string, start: number, direct?: boolean, calls?: number[],
+        /** Set when every `return` that hands it back stores it under this one
+         *  property of a new object (`return { a: v }`): the result holds it
+         *  only under `.a`. Absent: the result is it, or holds it some other way. */
+        into?: string,
         /** Each `return` that hands it back: its line, and the conditions it
          *  runs under (see `Use.when`) — ranges in the engine, text in the graph. */
         at?: { line: number; when?: Guard[] | string[] }[],
@@ -177,6 +181,9 @@ export interface Binding {
  * resolved to a declaration already on the scope stack.
  */
 export interface Use {
+    /** Engine only, removed when the use is attached: inside a `return`, the
+     *  property of the returned object this use is stored under. */
+    returnInto?: string;
     name: string;
     file: string;
     line: number;

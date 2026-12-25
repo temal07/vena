@@ -22,6 +22,8 @@ export function feedOf(target: { name: string; file: string; line: number; start
  * so a forward reference inside a `return` still stamps `returns`.
  */
 export function attachUse(found: Binding, use: Use, wasInReturnStatement: boolean, fn: Binding | null): void {
+    const returnInto = use.returnInto;
+    delete use.returnInto;
     if (wasInReturnStatement && fn) {
         if (!Array.isArray(fn.returns)) {
             fn.returns = [];
@@ -32,7 +34,11 @@ export function attachUse(found: Binding, use: Use, wasInReturnStatement: boolea
         if (!entry) {
             // push the IDENTITY of the thing being returned:
             entry = { name: found.name, file: found.file, start: found.start };
+            if (returnInto !== undefined) entry.into = returnInto;
             fn.returns.push(entry);
+        } else if (entry.into !== returnInto) {
+            // Handed back under another property, or whole: no one property.
+            delete entry.into;
         }
         // Which `return` it was, and when that return runs.
         entry.at ??= [];
