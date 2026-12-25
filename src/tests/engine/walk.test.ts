@@ -139,10 +139,12 @@ test("an assignment does not feed its target into itself", () => {
     expect(edges(`let x; x = 1;`)).toEqual([]);
 });
 
-// A member expression has no binding to point at, so no edge is invented —
+// `o.p = v` on a plain local object stores v in o (under `.p`); see
+// shapes.test.ts. A receiver with no binding of its own still gets no edge —
 // same rule as gap 1's unresolvable method calls.
-test("assigning to a property invents no edge", () => {
-    expect(edges(`function foo(){return 1} const o = {}; o.p = foo();`)).toEqual([]);
+test("assigning to a property feeds the object, or nothing when there is no object to name", () => {
+    expect(edges(`function foo(){return 1} const o = {}; o.p = foo();`)).toEqual(["foo -> o"]);
+    expect(edges(`function foo(){return 1} function get(){return {}} get().p = foo();`)).toEqual([]);
 });
 
 // The guard on save/restore. An early version wiped currentFeedTargets to []
