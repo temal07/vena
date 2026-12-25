@@ -220,6 +220,40 @@ test("traverse: destructuring past `||` or `??` takes the property it names", as
     expect(from).not.toContain("other@4");
 });
 
+// An arrow without braces returns its body: `(x) => x`, `(x) => ({ a: x })`.
+// It used to return nothing, so the value stopped at the parameter.
+test("traverse: an arrow's expression body is what it returns", async () => {
+    const source = [
+        "const id = (x: number) => x",                      // 1
+        "const wrap = (x: number) => ({ a: x, b: 2 })",     // 2
+        "const secret = 1",                                 // 3
+        "const same = id(secret)",                          // 4
+        "const viaA = wrap(secret).a",                      // 5
+        "const viaB = wrap(secret).b",                      // 6
+    ].join("\n");
+    const from = await reach(source, "m.ts:3:secret", "forward");
+    expect(from).toEqual(expect.arrayContaining(["same@4", "viaA@5"]));
+    expect(from).not.toContain("viaB@6");
+    expect(await reach(source, "m.ts:4:same", "backward")).toContain("secret@3");
+});
+
+// Inside `return function inner() { … }`, what inner reads isn't returned by
+// inner: only its own `return` is. A use in a default parameter isn't either.
+test("traverse: a nested function's body isn't part of the return around it", async () => {
+    const source = [
+        "const secret = 1",                                                      // 1
+        "function outer() { return function inner() { const used = secret; return 2 } }",  // 2
+        "const got = outer()()",                                                 // 3
+        "const withDefault = (x = secret) => 3",                                 // 4
+        "const fromDefault = withDefault()",                                     // 5
+    ].join("\n");
+    const from = await reach(source, "m.ts:1:secret", "forward");
+    expect(from).toContain("used@2");
+    expect(from).not.toContain("inner@2");
+    expect(from).not.toContain("got@3");
+    expect(from).not.toContain("fromDefault@5");
+});
+
 test("formatTrace: hops name the property", async () => {
     const graph = await oidcGraph();
     const lines = formatTrace(graph, traverse(graph, indexGraph(graph), resolveTarget(graph, "a.ts:8")[0]!));

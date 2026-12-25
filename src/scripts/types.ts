@@ -328,6 +328,11 @@ export type Scope = {
         Only works for function scopes
     */
     savedFunction: Binding | null;
+    /** Function scopes only: whether the walk was inside a `return` just
+     *  before entering. A function's own body isn't part of the return
+     *  around it (`return function inner() { … }`), so this is cleared on
+     *  entry and restored when the scope is popped. */
+    savedInReturn?: boolean;
     /** Function scopes only: the class `this` referred to before entering. */
     savedThisClass?: number | null;
 }

@@ -164,7 +164,17 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
     const isClass = node.type === "ClassDeclaration" || node.type === "ClassExpression";
     if (isClass) enterClass(node, results, stack);
 
+    // `(x) => x + 1`: an arrow without braces returns its body, as
+    // `{ return x + 1 }` would. Its parameters and defaults aren't returned.
+    const conciseBody = node.type === "ArrowFunctionExpression" && node.body.type !== "BlockStatement" ? node.body : undefined;
     for (const value of Object.values(node)) {
+        if (value === conciseBody) {
+            const previous = state.inReturnStatement;
+            state.inReturnStatement = true;
+            walkVariables(value, results, stack);
+            state.inReturnStatement = previous;
+            continue;
+        }
         walkVariables(value, results, stack);
     }
     if (isClass) leaveClass(node, results, stack);

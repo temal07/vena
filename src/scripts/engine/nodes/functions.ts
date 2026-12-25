@@ -107,6 +107,7 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
         savedFeedTargets: state.currentFeedTargets,
         savedFeedsInferred: state.currentFeedsInferred,
         savedFunction: state.currentFunction,
+        savedInReturn: state.inReturnStatement,
         savedThisClass: state.thisClass,
         fnReturnType: typeNameOf(node.returnType) ?? null,
     });
@@ -125,6 +126,8 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
     // scope we are currently in, which is important for identifying return statements
     // and properly attributing variable uses that escape through return.
     state.currentFunction = funcBinding ?? null;
+    // Only this function's own `return`s (or arrow body) return from it.
+    state.inReturnStatement = false;
 }
 
 // Arguments need to feed the parameters, i.e., 
@@ -341,6 +344,7 @@ export function leaveFunction(node: TSESTree.Node, results: Results, stack: Scop
     state.currentFeedTargets = closing.savedFeedTargets ?? [];
     state.currentFeedsInferred = closing.savedFeedsInferred ?? false;
     state.currentFunction = closing.savedFunction ?? null;
+    state.inReturnStatement = closing.savedInReturn ?? false;
     state.thisClass = closing.savedThisClass ?? null;
 
     // save the top list in results
