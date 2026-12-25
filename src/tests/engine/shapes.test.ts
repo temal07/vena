@@ -92,6 +92,24 @@ test("properties: destructuring a declaration reads each property", () => {
         .toEqual(expect.arrayContaining(["o -[part .a]-> a", "o -[part .b]-> renamed"]));
 });
 
+// `const { j } = { k: x }`: j takes `.j`, and x sits under `.k`, so x never
+// reaches j. It used to, labelled `.k`.
+test("properties: destructuring an object literal gives each name only its own property's value", () => {
+    const edges = feedsWithKeys(`const x = 1; const y = 2; const { j, k: renamed } = { k: x, j: y };`);
+    expect(edges).toEqual(expect.arrayContaining(["x -> renamed", "y -> j"]));
+    expect(edges.filter((e) => e.startsWith("x ") && e.endsWith(" j"))).toEqual([]);
+    expect(edges.filter((e) => e.startsWith("y ") && e.endsWith(" renamed"))).toEqual([]);
+});
+
+test("properties: destructuring an object literal keeps what happened to the value before it went in", () => {
+    expect(feedsWithKeys(`const o = { id: 1 }; const { k } = { k: o.id };`)).toContain("o -[part .id]-> k");
+    expect(feedsWithKeys(`const x = 1; const { k } = { k: { inner: x } };`)).toContain("x -[contained .inner]-> k");
+});
+
+test("properties: a destructuring rest still holds the properties it doesn't name", () => {
+    expect(feedsWithKeys(`const x = 1; const { j, ...rest } = { k: x, j: 2 };`)).toContain("x -[contained .k]-> rest");
+});
+
 // Gap 26: a whole object passed to a destructured parameter splits into its
 // properties; one property of an object-literal argument going into a plain
 // parameter is stored under that property.

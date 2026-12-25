@@ -7,7 +7,7 @@ import type { Binding, ParamSlot, Results, Scope } from "../../types";
 import { declareField, receiverOf, STORING_METHODS, thisFieldOf, throughWriteTarget, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf, makeBinding, placeholder } from "../scope";
-import { stampedFeed } from "../shapes";
+import { stampedFeeds } from "../shapes";
 import { type CallSite, state } from "../state";
 import { trace } from "../trace-hook";
 import { feedOf, makeUse } from "../uses";
@@ -315,7 +315,7 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             const property = node.callee.property as TSESTree.Identifier;
             const use = makeUse(property);
             if (state.currentFeedTargets.length > 0) {
-                use.feeds = state.currentFeedTargets.map(t => stampedFeed(t, "result"));
+                use.feeds = stampedFeeds(state.currentFeedTargets, "result");
             }
             use.call = node.range[0];
             state.pendingCallees.push({ site, use, inReturnStatement: state.inReturnStatement, fn: state.currentFunction });

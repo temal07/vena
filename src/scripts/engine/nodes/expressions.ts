@@ -5,7 +5,7 @@ import { TSESTree } from "@typescript-eslint/typescript-estree";
 import type { Binding, Results, Scope } from "../../types";
 import { fieldNameOf, noteFieldName, thisFieldOf, throughWriteTarget } from "../classes";
 import { chainOf, placeholder } from "../scope";
-import { itemFeeds, stampedFeed } from "../shapes";
+import { itemFeeds, stampedFeeds } from "../shapes";
 import { state } from "../state";
 import { makeUse } from "../uses";
 import { walkVariables } from "../walk";
@@ -100,7 +100,7 @@ export function visitMember(node: TSESTree.MemberExpression, results: Results, s
         const use = makeUse(node.property);
         use.name = name;
         if (state.currentFeedTargets.length > 0) {
-            use.feeds = state.currentFeedTargets.map(t => stampedFeed(t));
+            use.feeds = stampedFeeds(state.currentFeedTargets);
         }
         const items = itemFeeds();
         if (items.length > 0) use.feeds = [...(use.feeds ?? []), ...items];
@@ -114,7 +114,7 @@ export function visitMember(node: TSESTree.MemberExpression, results: Results, s
         const use = makeUse(node.property);
         use.name = memberName;
         if (state.currentFeedTargets.length > 0) {
-            use.feeds = state.currentFeedTargets.map(t => stampedFeed(t));
+            use.feeds = stampedFeeds(state.currentFeedTargets);
         }
         const items = itemFeeds();
         if (items.length > 0) use.feeds = [...(use.feeds ?? []), ...items];

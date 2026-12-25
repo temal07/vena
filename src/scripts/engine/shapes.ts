@@ -18,7 +18,7 @@ export function strongerShape(a: FlowShape | undefined, b: FlowShape | undefined
 }
 
 /** How a read reaches the place it lands. See `flowHere`. */
-type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean };
+type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string };
 
 /**
  * The properties read in a row from the value at the top of `ancestors`,
@@ -69,6 +69,12 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
     let shape = start;
     let candidate: string | undefined;   // key of the property just crossed
     let into: string | undefined;        // key under the outermost object crossed
+    // The shape before the one object literal crossed, while only one has
+    // been: what taking `into` back out of it gives (`const { k } = { k: x }`).
+    let beforeKey: FlowShape | undefined;
+    let unwrapped: FlowShape | undefined;
+    let wraps = 0;
+    let inner: string | undefined;       // key under the object inside the outermost
     const leaf = state.ancestors[state.ancestors.length - 1];
     const leafParent = state.ancestors[state.ancestors.length - 2];
     const leafGrand = state.ancestors[state.ancestors.length - 3];
@@ -84,7 +90,18 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
             out.from = from;
             if (fromPath !== undefined) out.fromPath = fromPath;
         }
-        if (final === "contained" && into !== undefined) out.into = into;
+        if (final === "contained" && into !== undefined) {
+            out.into = into;
+            if (unwrapped !== undefined) {
+                out.unwrapped = unwrapped;
+                // `{ k: o.id }`: taken back out, it is still `.id` of o.
+                if (unwrapped === "part" && from !== undefined) {
+                    out.unwrappedFrom = from;
+                    if (fromPath !== undefined) out.unwrappedFromPath = fromPath;
+                }
+            }
+            if (inner !== undefined) out.inner = inner;
+        }
         if (final === "computed" || final === "result") out.change = [child.range[0], child.range[1]];
         return out;
     };
@@ -99,6 +116,7 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                 if (parent.callee === child) {
                     shape = strongerShape(shape, "result");
                     into = undefined;
+                    unwrapped = undefined;
                     break;
                 }
                 // `x.m()`'s receiver, walked straight from the call: the call
@@ -148,6 +166,7 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                 const called = grand?.type === "CallExpression" && grand.callee === parent;
                 shape = strongerShape(shape, called ? "computed" : "part");
                 into = undefined;
+                unwrapped = undefined;
                 break;
             }
             // Inside an object or array. Gap 26 splits an object-literal
@@ -160,12 +179,16 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                     (call.arguments as TSESTree.Node[]).includes(object);
                 if (isArgPiece) return landing(child, shape);
                 candidate = parent.value === child ? keyName(parent) : undefined;
+                beforeKey = shape;
                 shape = strongerShape(shape, "contained");
                 break;
             }
             case "ObjectExpression":
                 // The outermost object's property is the one that counts.
+                inner = into;
                 into = candidate;
+                wraps++;
+                unwrapped = wraps === 1 && candidate !== undefined ? beforeKey : undefined;
                 candidate = undefined;
                 shape = strongerShape(shape, "contained");
                 break;
@@ -173,6 +196,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
             case "SpreadElement":
                 into = undefined;
                 candidate = undefined;
+                wraps++;
+                unwrapped = undefined;
+                inner = undefined;
                 shape = strongerShape(shape, "contained");
                 break;
             // `for (const x of xs)`: x is one element of xs.
@@ -261,10 +287,32 @@ export function landed<T extends Feed>(fed: T, how: { shape?: FlowShape; into?: 
     return out;
 }
 
-/** A feed for `target` from the read being walked, with its shape. */
-export function stampedFeed(target: Binding, start?: FlowShape): Feed {
+/**
+ * A feed for `target` from the read being walked, with its shape — or none,
+ * when the read never reaches it: `const { j } = { k: x }` takes `.j`, and x
+ * sits under `.k`.
+ */
+export function stampedFeed(target: Binding, start?: FlowShape): Feed | undefined {
     const fed = feedOf(target, state.currentFeedsInferred);
     const land = flowHere(start);
+    // `const { k } = { k: x }`: the name takes one property of the object the
+    // read sits in. Another property's name gets nothing; the same one gets
+    // x as it was before it went in.
+    const takes = state.declaratorKeys.get(target.start);
+    if (takes !== undefined && land.shape === "contained" && land.into !== undefined) {
+        if (takes !== land.into) return undefined;
+        if (land.unwrapped !== undefined) {
+            if (land.unwrapped !== "same") fed.shape = land.unwrapped;
+            if (land.unwrappedFrom !== undefined) fed.from = land.unwrappedFrom;
+            if (land.unwrappedFromPath !== undefined) fed.fromPath = land.unwrappedFromPath;
+            if (land.change) fed.change = land.change;
+            return fed;
+        }
+        // `const { k } = { k: { x: v } }`: k holds what was inside `.k`.
+        fed.shape = "contained";
+        if (land.inner !== undefined) fed.into = land.inner;
+        return fed;
+    }
     // `const { a } = o`: each name takes one property of the initialiser.
     const destructured = land.shape === "same" && state.ancestors[state.ancestors.length - 2]?.type === "VariableDeclaration"
         ? state.declaratorKeys.get(target.start)
@@ -280,4 +328,10 @@ export function stampedFeed(target: Binding, start?: FlowShape): Feed {
     if (land.fromPath !== undefined) fed.fromPath = land.fromPath;
     if (land.change) fed.change = land.change;
     return fed;
+}
+
+/** `stampedFeed` for each target; undefined when none is reached. */
+export function stampedFeeds(targets: Binding[], start?: FlowShape): Feed[] | undefined {
+    const out = targets.flatMap(t => stampedFeed(t, start) ?? []);
+    return out.length > 0 ? out : undefined;
 }

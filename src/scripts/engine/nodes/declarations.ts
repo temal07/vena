@@ -6,7 +6,7 @@ import type { Results, Scope } from "../../types";
 import { newedClassOf, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf } from "../scope";
-import { itemFeeds, stampedFeed } from "../shapes";
+import { itemFeeds, stampedFeeds } from "../shapes";
 import { state } from "../state";
 import { trace } from "../trace-hook";
 import { makeUse } from "../uses";
@@ -20,7 +20,7 @@ export function visitIdentifier(node: TSESTree.Identifier, results: Results, sta
         // Inferred is set only when true, so a proven feed stays exactly the
         // shape it has always been and graph.json doesn't grow a false on
         // every use.
-        use.feeds = state.currentFeedTargets.map(t => stampedFeed(t));
+        use.feeds = stampedFeeds(state.currentFeedTargets);
     }
     const items = itemFeeds();
     if (items.length > 0) use.feeds = [...(use.feeds ?? []), ...items];
