@@ -92,6 +92,11 @@ test("properties: destructuring a declaration reads each property", () => {
         .toEqual(expect.arrayContaining(["o -[part .a]-> a", "o -[part .b]-> renamed"]));
 });
 
+test("properties: destructuring past `||`, `??`, `await` or a cast still reads each property", () => {
+    expect(feedsWithKeys(`const o = { a: 1 }; const { a } = o || {};`)).toContain("o -[part .a]-> a");
+    expect(feedsWithKeys(`const o = { b: 1 }; const { b } = (o as any) ?? {};`)).toContain("o -[part .b]-> b");
+});
+
 // `const { j } = { k: x }`: j takes `.j`, and x sits under `.k`, so x never
 // reaches j. It used to, labelled `.k`.
 test("properties: destructuring an object literal gives each name only its own property's value", () => {

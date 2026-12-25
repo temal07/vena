@@ -18,7 +18,7 @@ export function strongerShape(a: FlowShape | undefined, b: FlowShape | undefined
 }
 
 /** How a read reaches the place it lands. See `flowHere`. */
-type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string; under?: string; wholeResult?: boolean };
+type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string; under?: string; wholeResult?: boolean; atDeclarator?: boolean };
 
 /**
  * The properties read in a row from the value at the top of `ancestors`,
@@ -150,8 +150,8 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
             case "VariableDeclaration":
             case "VariableDeclarator":
                 // `const { b } = f(x)`: the declarator gets f's whole result.
-                if (wasPure && shape === "result") return { ...landing(child, shape), wholeResult: true };
-                return landing(child, shape);
+                if (wasPure && shape === "result") return { ...landing(child, shape), wholeResult: true, atDeclarator: true };
+                return { ...landing(child, shape), atDeclarator: true };
             case "PropertyDefinition":
             case "ReturnStatement":
             case "ExportDefaultDeclaration":
@@ -170,7 +170,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
             case "ChainExpression":
                 pure = wasPure;
                 break;
+            // `f(x) ?? {}`: still f's result, when there is one.
             case "LogicalExpression":
+                pure = wasPure;
                 break;
             case "ConditionalExpression":
                 if (parent.test === child) return landing(parent, strongerShape(shape, "computed"));
@@ -344,7 +346,8 @@ export function stampedFeed(target: Binding, start?: FlowShape): Feed | undefine
         return fed;
     }
     // `const { a } = o`: each name takes one property of the initialiser.
-    const destructured = land.shape === "same" && state.ancestors[state.ancestors.length - 2]?.type === "VariableDeclaration"
+    // Also past `||`, `??`, `await` and casts: `const { a } = o || {}`.
+    const destructured = land.shape === "same" && land.atDeclarator
         ? state.declaratorKeys.get(target.start)
         : undefined;
     if (destructured !== undefined) {

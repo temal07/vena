@@ -186,7 +186,10 @@ export function traverse(
                         // Ours read out: the value itself. Stored again under
                         // another property: it is somewhere inside that one,
                         // which is as deep as we track.
-                        next = o.from === held ? undefined : o.into ?? held;
+                        // Something new computed from it (`\`${opts}\``, `f(opts)`
+                        // through a call we can't see): no property of the new
+                        // value is ours in particular, so follow all of it.
+                        next = o.from === held || o.shape === "computed" ? undefined : o.into ?? held;
                     } else {
                         next = o.into;
                     }
@@ -194,7 +197,8 @@ export function traverse(
                     if (held !== undefined) {
                         // Something stored under another property: not where ours came from.
                         if (o.into !== undefined && o.into !== held) continue;
-                        next = o.into === held || o.from !== undefined ? undefined : held;
+                        // Computed from the source: all of it may have gone in.
+                        next = o.into === held || o.from !== undefined || o.shape === "computed" ? undefined : held;
                     } else {
                         next = o.from;
                     }

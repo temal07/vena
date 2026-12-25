@@ -190,6 +190,36 @@ test("traverse: returned under different properties by different returns, it can
     expect(await reach(source, "m.ts:2:secret", "forward")).toContain("out@3");
 });
 
+// A value under `.timeout` of opts, then something computed from opts: what
+// comes out is new, so `.timeout` no longer names where the value is. The key
+// used to stay, and cut the trace at the next property read (`sig.length`).
+const COMPUTED_FROM = [
+    "const secret = 1",                         // 1
+    "const opts = { timeout: secret }",         // 2
+    "const sig = `${opts}`",                    // 3
+    "const out = sig.length",                   // 4
+].join("\n");
+
+test("traverse: a property key doesn't survive a hop that computes something new", async () => {
+    expect(await reach(COMPUTED_FROM, "m.ts:1:secret", "forward")).toContain("out@4");
+});
+
+test("traverse: backward, a property asked about doesn't survive a hop that computes something new", async () => {
+    expect(await reach(COMPUTED_FROM, "m.ts:4:out", "backward")).toContain("secret@1");
+});
+
+test("traverse: destructuring past `||` or `??` takes the property it names", async () => {
+    const source = [
+        "const secret = 1",                                   // 1
+        "const opts = { timeout: secret, other: 2 }",         // 2
+        "const { timeout } = opts || {}",                     // 3
+        "const { other } = opts ?? {}",                       // 4
+    ].join("\n");
+    const from = await reach(source, "m.ts:1:secret", "forward");
+    expect(from).toContain("timeout@3");
+    expect(from).not.toContain("other@4");
+});
+
 test("formatTrace: hops name the property", async () => {
     const graph = await oidcGraph();
     const lines = formatTrace(graph, traverse(graph, indexGraph(graph), resolveTarget(graph, "a.ts:8")[0]!));
