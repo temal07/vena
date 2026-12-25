@@ -337,6 +337,30 @@ function fieldOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null
 }
 
 /**
+ * `o.k = v` on a plain object — a local name with no class we know: v is now
+ * stored in o under `.k`. `o.a.b = v` and `o.a[i] = v` store it somewhere
+ * inside `.a`, which is as deep as we track; `o[i] = v`, somewhere in o.
+ */
+function objectWritten(left: TSESTree.MemberExpression, chain: Scope[], thisCls: number | null): Feed | undefined {
+    let root: TSESTree.Node = left;
+    let key: string | undefined;
+    while (root.type === "MemberExpression" || root.type === "TSNonNullExpression") {
+        if (root.type === "TSNonNullExpression") { root = root.expression; continue; }
+        key = root.computed ? undefined : fieldNameOf(root.property);
+        root = root.object;
+    }
+    if (root.type !== "Identifier") return undefined;
+    // A class instance's fields are resolveFields' own business.
+    if (classOfExpr(root, chain, thisCls) !== undefined) return undefined;
+    const holder = lookup(root.name, chain);
+    if (!holder || (holder.kind !== "variable" && holder.kind !== "param")) return undefined;
+    const fed = feedOf(holder, false);
+    fed.shape = "contained";
+    if (key !== undefined) fed.into = key;
+    return fed;
+}
+
+/**
  * Gap 20, after the walk: give every field a node, point each write's
  * placeholder at it, and attach each read. A field nothing declares gets its
  * node at its first write in the owning class's chain — a real identifier
@@ -420,7 +444,12 @@ export function resolveFields(results: Results): Map<number, Feed[]> {
             continue;
         }
         const around = write.fallback.map((t) => feedOf(t, write.fallbackInferred));
-        answers.set(write.id, field ? [feedOf(field, false), ...around] : around);
+        if (field) {
+            answers.set(write.id, [feedOf(field, false), ...around]);
+            continue;
+        }
+        const holder = field ? undefined : objectWritten(write.left, write.chain, write.thisClass);
+        answers.set(write.id, holder ? [holder, ...around] : around);
     }
     // Writes through a field feed it only when it exists; see FieldThroughWrite.
     for (const write of state.fieldThroughWrites) {

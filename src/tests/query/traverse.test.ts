@@ -254,6 +254,26 @@ test("traverse: a nested function's body isn't part of the return around it", as
     expect(from).not.toContain("fromDefault@5");
 });
 
+// A field written after the object exists: `o.k = secret`, then `o.k`. It
+// used to go nowhere. Reading another property still doesn't reach it.
+test("traverse: a property written onto a plain object comes out through that property", async () => {
+    const source = [
+        "const secret = 1",                       // 1
+        "const o: any = {}",                      // 2
+        "o.k = secret",                           // 3
+        "const viaK = o.k",                       // 4
+        "const viaJ = o.j",                       // 5
+        "function fill(t: any) { t.k = secret }", // 6
+        "const p: any = {}",                      // 7
+        "fill(p)",                                // 8
+    ].join("\n");
+    const from = await reach(source, "m.ts:1:secret", "forward");
+    expect(from).toEqual(expect.arrayContaining(["o@2", "viaK@4", "t@6"]));
+    expect(from).not.toContain("viaJ@5");
+    expect(await reach(source, "m.ts:4:viaK", "backward")).toContain("secret@1");
+    expect(await reach(source, "m.ts:5:viaJ", "backward")).not.toContain("secret@1");
+});
+
 test("formatTrace: hops name the property", async () => {
     const graph = await oidcGraph();
     const lines = formatTrace(graph, traverse(graph, indexGraph(graph), resolveTarget(graph, "a.ts:8")[0]!));

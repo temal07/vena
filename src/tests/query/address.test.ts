@@ -97,9 +97,9 @@ test("resolveLine: a line with flow through it gives that flow's edges", async (
 test("resolveLine: a line with no flow through it gives the values it reads", async () => {
     const { graph, done } = await graphOf({
         "a.ts": [
-            "function g(ctx) {",       // 1
+            "function g() {",          // 1
             "  const user = 1",        // 2
-            "  ctx.auth = {",          // 3
+            "  ctx().auth = {",        // 3
             "    user,",               // 4
             "  }",                     // 5
             "}",                       // 6

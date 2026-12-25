@@ -97,6 +97,14 @@ test("properties: destructuring past `||`, `??`, `await` or a cast still reads e
     expect(feedsWithKeys(`const o = { b: 1 }; const { b } = (o as any) ?? {};`)).toContain("o -[part .b]-> b");
 });
 
+// `o.k = v` on a plain object: v is stored in o under `.k`, as `{ k: v }` would.
+test("properties: writing a property of a plain object stores the value in it", () => {
+    expect(feedsWithKeys(`const x = 1; const o: any = {}; o.k = x;`)).toContain("x -[contained .k]-> o");
+    // Deeper writes keep the outer property; a computed key, none.
+    expect(feedsWithKeys(`const x = 1; const o: any = {}; o.a.b = x;`)).toContain("x -[contained .a]-> o");
+    expect(feedsWithKeys(`const x = 1; const i = 0; const arr: any[] = []; arr[i] = x;`)).toContain("x -[contained]-> arr");
+});
+
 // `const { j } = { k: x }`: j takes `.j`, and x sits under `.k`, so x never
 // reaches j. It used to, labelled `.k`.
 test("properties: destructuring an object literal gives each name only its own property's value", () => {
