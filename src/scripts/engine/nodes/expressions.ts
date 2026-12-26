@@ -5,7 +5,7 @@ import { TSESTree } from "@typescript-eslint/typescript-estree";
 import type { Binding, Results, Scope } from "../../types";
 import { fieldNameOf, noteFieldName, thisFieldOf, throughWriteTarget } from "../classes";
 import { chainOf, placeholder } from "../scope";
-import { itemFeeds, stampedFeeds, returnKeyHere } from "../shapes";
+import { itemFeeds, stampedFeeds, markReturn } from "../shapes";
 import { state } from "../state";
 import { makeUse } from "../uses";
 import { walkVariables } from "../walk";
@@ -98,8 +98,7 @@ export function visitMember(node: TSESTree.MemberExpression, results: Results, s
         : undefined;
     if (name !== undefined) {
         const use = makeUse(node.property);
-        const returnInto = returnKeyHere();
-        if (returnInto !== undefined) use.returnInto = returnInto;
+        markReturn(use);
         use.name = name;
         if (state.currentFeedTargets.length > 0) {
             use.feeds = stampedFeeds(state.currentFeedTargets);
@@ -114,8 +113,7 @@ export function visitMember(node: TSESTree.MemberExpression, results: Results, s
     const memberName = node.computed ? undefined : fieldNameOf(node.property);
     if (memberName !== undefined) {
         const use = makeUse(node.property);
-        const returnInto = returnKeyHere();
-        if (returnInto !== undefined) use.returnInto = returnInto;
+        markReturn(use);
         use.name = memberName;
         if (state.currentFeedTargets.length > 0) {
             use.feeds = stampedFeeds(state.currentFeedTargets);

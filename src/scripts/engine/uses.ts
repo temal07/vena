@@ -23,7 +23,9 @@ export function feedOf(target: { name: string; file: string; line: number; start
  */
 export function attachUse(found: Binding, use: Use, wasInReturnStatement: boolean, fn: Binding | null): void {
     const returnInto = use.returnInto;
+    const returnFrom = use.returnFrom;
     delete use.returnInto;
+    delete use.returnFrom;
     if (wasInReturnStatement && fn) {
         if (!Array.isArray(fn.returns)) {
             fn.returns = [];
@@ -35,10 +37,12 @@ export function attachUse(found: Binding, use: Use, wasInReturnStatement: boolea
             // push the IDENTITY of the thing being returned:
             entry = { name: found.name, file: found.file, start: found.start };
             if (returnInto !== undefined) entry.into = returnInto;
+            if (returnFrom !== undefined) entry.from = returnFrom;
             fn.returns.push(entry);
-        } else if (entry.into !== returnInto) {
+        } else {
             // Handed back under another property, or whole: no one property.
-            delete entry.into;
+            if (entry.into !== returnInto) delete entry.into;
+            if (entry.from !== returnFrom) delete entry.from;
         }
         // Which `return` it was, and when that return runs.
         entry.at ??= [];

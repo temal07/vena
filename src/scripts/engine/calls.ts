@@ -136,6 +136,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             receiver: write.receiver, file: state.currentFile, id: write.id,
             around: write.fallback.map((target) => feedOf(target, write.fallbackInferred)).flatMap(expand),
             ...(write.member !== undefined && { member: write.member }),
+            ...(write.plain && { plain: write.plain }),
         });
     }
 

@@ -304,9 +304,13 @@ export function traverse(
                     returned.direct === true;
                 if (!applies) continue;
                 const inCall = innermostCallTo(context, fn);
+                // `return v.a`: the result is `.a` of v. Holding `.a`, the
+                // result is what we hold; holding another property, it stays
+                // in v and is not handed back.
+                if (returned.from !== undefined && held !== undefined && held !== returned.from) continue;
                 // `return { a: v }`: the result holds v under `.a` — and what
                 // was under a property of v, somewhere inside `.a`.
-                const nextHeld = returned.into ?? held;
+                const nextHeld = returned.into ?? (returned.from !== undefined ? undefined : held);
                 walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, nextHeld, { returned });
             }
         } else if (node.kind === "function" && node.returns) {
@@ -319,7 +323,9 @@ export function traverse(
                 // `return { a: v }`: v is where `.a` came from, not `.b`; asked
                 // about `.a` or the whole result, it is v itself.
                 if (returned.into !== undefined && held !== undefined && held !== returned.into) continue;
-                const nextHeld = returned.into !== undefined ? undefined : held;
+                // `return v.a`: what came back is `.a` of v, whichever part
+                // of the result we were asked about.
+                const nextHeld = returned.from ?? (returned.into !== undefined ? undefined : held);
                 // `return f(x)`: what came back is f's result at that call, so f
                 // is entered through it. `return v` (or an older graph): v itself.
                 const calls = returnedCalls(node, returned);

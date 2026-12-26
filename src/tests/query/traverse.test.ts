@@ -190,6 +190,58 @@ test("traverse: returned under different properties by different returns, it can
     expect(await reach(source, "m.ts:2:secret", "forward")).toContain("out@3");
 });
 
+// `return o.a` hands back `.a` of o, not o: what was stored under `.a` comes
+// out, what was stored under `.b` stays in o. The cache in `resolveSite`
+// (`site.resolved ??= …; return site.resolved`) is this shape.
+const PICKS = [
+    "function make(n: number) { return { cb: n } }",                  // 1
+    "function pick(o: { a?: any; b?: any }, x: number, y: number) {", // 2
+    "    o.a ??= make(x)",                                             // 3
+    "    o.b = y",                                                     // 4
+    "    return o.a",                                                  // 5
+    "}",                                                               // 6
+    "const got = pick({}, 1, 2)",                                      // 7
+    "const { cb } = pick({}, 3, 4)",                                   // 8
+].join("\n");
+
+test("traverse: a returned property comes out of the result, and only that property", async () => {
+    const fromX = await reach(PICKS, "m.ts:2:x", "forward");
+    expect(fromX).toEqual(expect.arrayContaining(["got@7", "cb@8"]));
+    expect(await reach(PICKS, "m.ts:2:y", "forward")).not.toContain("got@7");
+});
+
+test("traverse: backward, a returned property comes from what was stored under it", async () => {
+    const intoGot = await reach(PICKS, "m.ts:7:got", "backward");
+    expect(intoGot).toContain("x@2");
+    expect(intoGot).not.toContain("y@2");
+    expect(await reach(PICKS, "m.ts:8:cb", "backward")).toEqual(expect.arrayContaining(["make@1", "x@2"]));
+});
+
+// The same cache with the object's type imported from another file: a type is
+// no class, so the write is a plain object's, as it is with a local type.
+const IMPORTED_SITE = {
+    "state.ts": "export type Site = { name: string; resolved?: { cb: number } };",
+    "a.ts": [
+        'import { type Site } from "./state";',                  // 1
+        "function make(n: number) { return { cb: n } }",          // 2
+        "export function resolve(site: Site, x: number) {",       // 3
+        "    site.resolved ??= make(x);",                          // 4
+        "    return site.resolved;",                               // 5
+        "}",                                                       // 6
+    ].join("\n"),
+    "b.ts": [
+        'import { resolve } from "./a";',                          // 1
+        "export const { cb } = resolve({ name: 'n' }, 7);",        // 2
+    ].join("\n"),
+};
+
+test("traverse: a property written on an object whose type is imported is stored in it", async () => {
+    const { graph, done } = await graphOf(IMPORTED_SITE);
+    expect(reached(graph, "a.ts:3:x", "forward")).toContain("cb@2");
+    expect(reached(graph, "b.ts:2:cb", "backward")).toEqual(expect.arrayContaining(["make@2", "x@3"]));
+    await done();
+});
+
 // A value under `.timeout` of opts, then something computed from opts: what
 // comes out is new, so `.timeout` no longer names where the value is. The key
 // used to stay, and cut the trace at the next property read (`sig.length`).
