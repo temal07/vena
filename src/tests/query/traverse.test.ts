@@ -7,7 +7,7 @@ import { rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { analyse } from '../../scripts/analyse';
 import { formatTrace, type Graph, indexGraph, resolveTarget, traverse } from '../../scripts/query';
-import { GRAPH, GRAPH_FN, GRAPH_INF, names, occ, oidcGraph, reach, reached } from './helpers';
+import { GRAPH, GRAPH_FN, GRAPH_INF, graphOf, names, occ, oidcGraph, reach, reached } from './helpers';
 
 /* -------------------------------------------------------------- traversal */
 
@@ -272,6 +272,66 @@ test("traverse: a property written onto a plain object comes out through that pr
     expect(from).not.toContain("viaJ@5");
     expect(await reach(source, "m.ts:4:viaK", "backward")).toContain("secret@1");
     expect(await reach(source, "m.ts:5:viaJ", "backward")).not.toContain("secret@1");
+});
+
+/* ------------------------------------------- calls through an interface */
+
+// A call on a value typed by an interface reaches every class implementing
+// it, across files: through `implements`, an interface that extends it, or an
+// abstract base class. With one candidate the hop is proven; with several,
+// each is inferred, since only one runs.
+const ROUTERS = {
+    "router.ts": [
+        "export interface Router { add(path: string): void; match(path: string): string }",  // 1
+        "export interface Smart extends Router { name: string }",                            // 2
+    ].join("\n"),
+    "a.ts": [
+        "import type { Router } from './router'",
+        "export class A implements Router { add(path: string) { const inA = path } match(path: string) { return path } }",  // 2
+    ].join("\n"),
+    "b.ts": [
+        "import type { Smart } from './router'",
+        "export class B implements Smart { name = 'b'; add(path: string) { const inB = path } match(path: string) { return '' } }",  // 2
+    ].join("\n"),
+    "base.ts": [
+        "export abstract class Store { abstract save(v: string): void; load(k: string) { return k } }",  // 1
+        "export class Mem extends Store { save(v: string) { const inMem = v } }",                      // 2
+    ].join("\n"),
+    "app.ts": [
+        "import type { Router } from './router'",              // 1
+        "import type { Store } from './base'",                 // 2
+        "declare const router: Router",                        // 3
+        "declare const store: Store",                          // 4
+        "export function go(secret: string) {",                // 5
+        "  router.add(secret)",                                // 6
+        "  const got = router.match(secret)",                  // 7
+        "  store.save(secret)",                                // 8
+        "  const loaded = store.load(secret)",                 // 9
+        "}",
+    ].join("\n"),
+};
+
+test("traverse: a call on an interface reaches every implementing class, across files", async () => {
+    const { graph, done } = await graphOf(ROUTERS);
+    const from = reached(graph, "app.ts:5:secret");
+    expect(from).toEqual(expect.arrayContaining(["inA@2", "inB@2", "got@7", "inMem@2", "loaded@9"]));
+    const steps = traverse(graph, indexGraph(graph), resolveTarget(graph, "app.ts:5:secret")[0]!, { maxDepth: 20 }).steps;
+    const hop = (name: string, file: string) => steps.find((s) => s.node.name === name && s.node.file.endsWith(file) && !s.revisited);
+    // Two routers implement Router: inferred. One class has save: proven.
+    expect(hop("path", "a.ts")?.inferred).toBe(true);
+    expect(hop("v", "base.ts")?.inferred).toBe(false);
+    await done();
+});
+
+test("traverse: with no class implementing the interface, the one method of that name still answers", async () => {
+    const source = [
+        "interface Store { save(x: string): void }",
+        "class Mem { save(x: string) { const kept = x } }",   // 2 — no `implements`
+        "const secret = 'a'",                                   // 3
+        "const st: Store = new Mem() as any",
+        "st.save(secret)",
+    ].join("\n");
+    expect(await reach(source, "m.ts:3:secret", "forward")).toContain("kept@2");
 });
 
 test("formatTrace: hops name the property", async () => {

@@ -137,6 +137,10 @@ export function enterClass(node: TSESTree.ClassDeclaration | TSESTree.ClassExpre
         const binding = state.classBindings.get(id);
         if (binding) binding.superName = node.superClass.name;
     }
+    // `class R implements Router<T>`: a call on a Router can reach R's method.
+    const parents = (node.implements ?? []).flatMap((i) => i.expression.type === "Identifier" ? [i.expression.name] : []);
+    const declared = state.classBindings.get(id);
+    if (declared && parents.length > 0) declared.typeParents = parents;
     state.savedThisClasses.push(state.thisClass);
     state.thisClass = id;
     // `const C = class { constructor(p) {} }` — `new C(x)` finds `C`, the

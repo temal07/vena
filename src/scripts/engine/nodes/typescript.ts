@@ -13,6 +13,11 @@ import { walkVariables } from "../walk";
 // Note: enum needs a separate handling since there could be variables inside
 export function visitTypeDeclaration(node: TSESTree.TSInterfaceDeclaration | TSESTree.TSTypeAliasDeclaration, results: Results, stack: Scope[]): void {
    const typeBinding = makeBinding(node.id, "declaration", "type");
+   // `interface B extends A`: what implements B implements A too.
+   if (node.type === "TSInterfaceDeclaration") {
+       const parents = node.extends.flatMap((h) => h.expression.type === "Identifier" ? [h.expression.name] : []);
+       if (parents.length > 0) typeBinding.typeParents = parents;
+   }
    // `type H = (c: Ctx, next: Next) => …` — what each parameter is.
    if (node.type === "TSTypeAliasDeclaration" && node.typeAnnotation.type === "TSFunctionType") {
        typeBinding.fnParamTypes = node.typeAnnotation.params.map((param) =>
