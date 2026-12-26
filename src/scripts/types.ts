@@ -28,6 +28,9 @@
  *                   parameter property (`constructor(private x)`), or the
  *                   first `this.x =` write when neither exists.
  */
+/** One way a `return` hands a value back; see `Binding.returns`. */
+export type ReturnWay = { into?: string; from?: string; computed?: true };
+
 export type Kind = "function" |
     "param" |
     "class" |
@@ -162,13 +165,13 @@ export interface Binding {
      *  difference to keep a value inside the call it belongs to. */
     returns?: {
         name: string, file: string, start: number, direct?: boolean, calls?: number[],
-        /** Set when every `return` that hands it back stores it under this one
-         *  property of a new object (`return { a: v }`): the result holds it
-         *  only under `.a`. Absent: the result is it, or holds it some other way. */
-        into?: string,
-        /** Set when every `return` that hands it back returns this one property
-         *  of it (`return o.a`): the result is `.a` of it, not all of it. */
-        from?: string,
+        /** How the returns hand it back, one entry per distinct way: under
+         *  which property of the result (`into`, a path as `intoPath` is),
+         *  which property of it (`from`, a path as `fromPath` is), and whether
+         *  something computed from it is what goes back (`computed`: `return
+         *  f(x)`, `return { n: x.a + 1 }`). Absent: an older graph, or only
+         *  as a whole. */
+        ways?: ReturnWay[],
         /** Each `return` that hands it back: its line, and the conditions it
          *  runs under (see `Use.when`) — ranges in the engine, text in the graph. */
         at?: { line: number; when?: Guard[] | string[] }[],
@@ -188,12 +191,12 @@ export interface Binding {
  * resolved to a declaration already on the scope stack.
  */
 export interface Use {
-    /** Engine only, removed when the use is attached: inside a `return`, the
-     *  property of the returned object this use is stored under. */
-    returnInto?: string;
-    /** Engine only, removed when the use is attached: inside a `return`, the
-     *  property of this value that is returned (`return o.a` gives `a`). */
-    returnFrom?: string;
+    /** Engine only, removed when the use is attached: inside a `return`, how
+     *  the result holds this value (see `Binding.returns`). */
+    returnWay?: ReturnWay;
+    /** Engine only, removed when the use is attached: inside a `return`, a
+     *  check on what is returned (`return x && y` for x), not handed back. */
+    returnGuard?: boolean;
     name: string;
     file: string;
     line: number;
@@ -229,6 +232,10 @@ export interface Use {
         shape?: FlowShape;
         /** `contained` under this property of the target (`{ body: data }`). */
         into?: string;
+        /** `contained`: every property it is under, outermost first, when
+         *  that's more than one (`{ top: { mid: x } }` gives `top.mid`). A
+         *  last `*` says a computed key follows: somewhere under the rest. */
+        intoPath?: string;
         /** `part`: this property of the source (`share.id`). */
         from?: string;
         /** `part`: every property taken in a row, when that's more than one:
@@ -532,6 +539,8 @@ export type Occurrence = {
     shape?: FlowShape;
     /** The value lands under this property of the target. */
     into?: string;
+    /** Every property it lands under, when more than one; see `Use.feeds`. */
+    intoPath?: string;
     /** The target receives this property of the source. */
     from?: string;
     /** Every property it receives, when more than one; see `Use.feeds`. */

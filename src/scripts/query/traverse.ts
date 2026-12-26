@@ -56,6 +56,103 @@ function hasNonArgument(edge: GraphEdge): boolean {
     return edge.occurrences.some((o) => o.argOf === undefined);
 }
 
+/** Properties a value is under, outermost first: `["auth", "url"]`. */
+type Path = readonly string[];
+
+/** How many properties deep a trace tracks. Deeper ones are dropped from the
+ *  inside, which follows more of the object, never less. */
+const MAX_HELD = 4;
+
+/** The properties an occurrence reads, outermost first (`env.ADMIN_EMAILS`). */
+function readOf(o: Occurrence): string[] {
+    return o.fromPath !== undefined ? o.fromPath.split(".") : [o.from!];
+}
+
+/**
+ * What is left of `held` after reading `keys` out: undefined when the read
+ * takes another property (not ours). Reading deeper than we hold takes a part
+ * of ours, so all of what comes out is followed.
+ */
+function peeled(held: Path, keys: readonly string[]): Path | undefined {
+    const n = Math.min(held.length, keys.length);
+    for (let i = 0; i < n; i++) if (held[i] !== keys[i]) return undefined;
+    return held.slice(n);
+}
+
+/** A stored-under path as the graph writes it: `top.mid`, or `top.*` when a
+ *  computed key follows `.top`. */
+type Into = { keys: string[]; open: boolean };
+
+function parseInto(path: string): Into {
+    const keys = path.split(".");
+    const open = keys[keys.length - 1] === "*";
+    return { keys: open ? keys.slice(0, -1) : keys, open };
+}
+
+const intoOf = (o: Occurrence): Into => parseInto(o.intoPath ?? o.into!);
+
+/** `held`, stored under `into`: inside an open path, all of what is under its
+ *  known part. */
+function wrapped(into: Into, held: Path): Path {
+    return into.open ? into.keys.slice(0, MAX_HELD) : wrappedAll(into.keys, held);
+}
+
+/** Where `held` came from, if it was stored under `into`: undefined when it
+ *  was another property; anything, past an open path's known part. */
+function unwrapped(held: Path, into: Into): Path | undefined {
+    const rest = peeled(held, into.keys);
+    if (rest === undefined) return undefined;
+    return into.open && held.length > into.keys.length ? [] : rest;
+}
+
+/** `held`, stored under each of `keys`, outermost first. */
+function wrappedAll(keys: readonly string[], held: Path): Path {
+    return [...keys, ...held].slice(0, MAX_HELD);
+}
+
+/** Returned values, each way it is handed back; see `Binding.returns`. */
+type Way = NonNullable<Returned["ways"]>[number];
+const waysOf = (returned: Returned): Way[] => returned.ways ?? [{}];
+
+/** Distinct paths, once each. */
+function distinct(paths: Path[]): Path[] {
+    const seen = new Map<string, Path>();
+    for (const p of paths) seen.set(p.join("\u0000"), p);
+    return [...seen.values()];
+}
+
+/**
+ * Forward: holding `held` of a returned value, what of the result holds it,
+ * once per way it is returned. `return v.a`: holding `.a`, the result is what
+ * was under it; holding another property, it stays in v. `return { a: v }`:
+ * the result holds v, and all under it, at `.a`. Computed from v
+ * (`return v.items.filter(…)`), it is taken to keep v's properties, as a
+ * return always was: following all of it lost what `.a` was held through
+ * `reduce` and the like, and reached every field of the result.
+ */
+function heldOut(returned: Returned, held: Path): Path[] {
+    return distinct(waysOf(returned).flatMap((way): Path[] => {
+        const from = way.from?.split(".");
+        const rest = from ? peeled(held, from) : held;
+        if (rest === undefined) return [];
+        return [way.into !== undefined ? wrapped(parseInto(way.into), rest) : rest];
+    }));
+}
+
+/**
+ * Backward: asked about `held` of the result, what of the returned value it
+ * came from, once per way. `return { a: v }`: `.a.k` came from `.k` of v,
+ * `.b` not from v at all. `return v.a`: `.k` came from `.a.k` of v.
+ */
+function heldIn(returned: Returned, held: Path): Path[] {
+    return distinct(waysOf(returned).flatMap((way): Path[] => {
+        const rest = way.into !== undefined ? unwrapped(held, parseInto(way.into)) : held;
+        if (rest === undefined) return [];
+        const from = way.from?.split(".");
+        return [from ? wrappedAll(from, rest) : rest];
+    }));
+}
+
 /* ---------------------------------------------------------------- traversal */
 
 export type TraverseOptions = {
@@ -80,7 +177,7 @@ export function traverse(
     const strict = options.strict ?? false;
 
     const result: TraceResult = { steps: [], truncated: false, depthLimited: false };
-    const visited = new Set<string>();
+    const visited = new Map<string, Path[]>();
     const arrow = direction === "forward" ? "->" : "<-";
 
     /**
@@ -134,12 +231,13 @@ export function traverse(
         /** Backward: holding this function's result at these calls. */
         enteredBy?: CallSites,
         /**
-         * The property of this node the value is under. Forward: what we
-         * follow was stored under it (`{ authorizationURL: x }`), so it leaves
-         * only through a read of that property or by the whole object moving
-         * on. Backward: we are asking where that property came from.
+         * The properties of this node the value is under, outermost first.
+         * Forward: what we follow was stored under them (`{ auth: { url: x } }`
+         * holds x at auth.url), so it leaves only through a read of them or by
+         * the whole object moving on. Backward: we are asking where they came
+         * from. Empty: the node itself.
          */
-        held?: string,
+        held: Path = [],
         via?: Via,
     ): void {
         // Checked before emitting rather than after, so `maxNodes` is a hard cap
@@ -156,13 +254,16 @@ export function traverse(
             context.map((entry) => `${entry.fn}@${keyOf(entry.sites)}`).join(";"),
             returnTo === "any" ? "*" : returnTo ? keyOf(returnTo) : "",
             enteredBy ? keyOf(enteredBy) : "",
-            held ?? "",
         ].join("|");
-        if (visited.has(key)) {
+        // Following `.a` of a node already follows all under it: `.a.b` there
+        // is nothing new. A path is visited when it, or one it starts with, was.
+        const paths = visited.get(key);
+        if (paths?.some((p) => p.length <= held.length && p.every((k, i) => held[i] === k))) {
             result.steps.push({ node, depth, note, revisited: true, inferred, via });
             return;
         }
-        visited.add(key);
+        if (paths) paths.push(held);
+        else visited.set(key, [held]);
         result.steps.push({ node, depth, note, revisited: false, inferred, via });
 
         if (depth >= maxDepth) {
@@ -175,38 +276,42 @@ export function traverse(
          * property it is under, and the property it is under after. Grouped,
          * since one edge's occurrences can disagree.
          */
-        const byProperty = (edge: GraphEdge): { edge: GraphEdge; held?: string }[] => {
-            const groups = new Map<string, Occurrence[]>();
+        const byProperty = (edge: GraphEdge): { edge: GraphEdge; held: Path }[] => {
+            const groups = new Map<string, { held: Path; occurrences: Occurrence[] }>();
             for (const o of edge.occurrences) {
-                let next: string | undefined;
+                let next: Path | undefined;
                 if (direction === "forward") {
-                    if (held !== undefined) {
-                        // Another property read out: not ours.
-                        if (o.from !== undefined && o.from !== held) continue;
-                        // Ours read out: the value itself. Stored again under
-                        // another property: it is somewhere inside that one,
-                        // which is as deep as we track.
-                        // Something new computed from it (`\`${opts}\``, `f(opts)`
-                        // through a call we can't see): no property of the new
-                        // value is ours in particular, so follow all of it.
-                        next = o.from === held || o.shape === "computed" ? undefined : o.into ?? held;
+                    // Something new computed from it (`\`${opts}\``, `f(opts)`
+                    // through a call we can't see): no property of the new
+                    // value is ours in particular, so follow all of it —
+                    // unless it read another property than ours (`opts.retries * 2`).
+                    if (o.shape === "computed") {
+                        const ours = o.from === undefined || peeled(held, readOf(o)) !== undefined;
+                        // `{ k: a + b }`: the new value is under `.k`.
+                        next = !ours ? undefined : o.into !== undefined ? wrapped(intoOf(o), []) : [];
                     } else {
-                        next = o.into;
+                        // A read of properties: peel ours off, or not ours.
+                        const rest = o.from !== undefined ? peeled(held, readOf(o)) : held;
+                        // Stored under a property: ours is inside it.
+                        if (rest !== undefined) next = o.into !== undefined ? wrapped(intoOf(o), rest) : rest;
                     }
                 } else {
-                    if (held !== undefined) {
-                        // Something stored under another property: not where ours came from.
-                        if (o.into !== undefined && o.into !== held) continue;
-                        // Computed from the source: all of it may have gone in.
-                        next = o.into === held || o.from !== undefined || o.shape === "computed" ? undefined : held;
-                    } else {
-                        next = o.from;
+                    // Stored under a property: where ours came from only if it
+                    // is that one.
+                    const rest = o.into !== undefined ? unwrapped(held, intoOf(o)) : held;
+                    if (rest !== undefined) {
+                        // Computed from the source: all of what it read may have gone in.
+                        if (o.shape === "computed") next = o.from !== undefined ? wrappedAll(readOf(o), []) : [];
+                        // Read out of the source: ours is under those properties of it.
+                        else next = o.from !== undefined ? wrappedAll(readOf(o), rest) : rest;
                     }
                 }
-                const key = next ?? "";
-                (groups.get(key) ?? groups.set(key, []).get(key)!).push(o);
+                if (next === undefined) continue;
+                const key = next.join("\u0000");
+                const group = groups.get(key) ?? groups.set(key, { held: next, occurrences: [] }).get(key)!;
+                group.occurrences.push(o);
             }
-            return [...groups].map(([key, occurrences]) => ({ edge: { ...edge, occurrences }, held: key === "" ? undefined : key }));
+            return [...groups.values()].map(({ held, occurrences }) => ({ edge: { ...edge, occurrences }, held }));
         };
 
         const follow = (edge: GraphEdge, nextContext: Context) => {
@@ -225,7 +330,7 @@ export function traverse(
             return tags.size > 0 ? ` [${[...tags].join(" | ")}]` : "";
         };
 
-        const followOne = (edge: GraphEdge, nextContext: Context, nextHeld: string | undefined) => {
+        const followOne = (edge: GraphEdge, nextContext: Context, nextHeld: Path) => {
             if (strict && edge.inferred) return;
             const next = index.byId.get(direction === "forward" ? edge.target : edge.source);
             if (!next) return;
@@ -304,14 +409,9 @@ export function traverse(
                     returned.direct === true;
                 if (!applies) continue;
                 const inCall = innermostCallTo(context, fn);
-                // `return v.a`: the result is `.a` of v. Holding `.a`, the
-                // result is what we hold; holding another property, it stays
-                // in v and is not handed back.
-                if (returned.from !== undefined && held !== undefined && held !== returned.from) continue;
-                // `return { a: v }`: the result holds v under `.a` — and what
-                // was under a property of v, somewhere inside `.a`.
-                const nextHeld = returned.into ?? (returned.from !== undefined ? undefined : held);
-                walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, nextHeld, { returned });
+                for (const nextHeld of heldOut(returned, held)) {
+                    walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, nextHeld, { returned });
+                }
             }
         } else if (node.kind === "function" && node.returns) {
             // Reached through a call's result: its returns are inside that call.
@@ -320,17 +420,13 @@ export function traverse(
             for (const returned of node.returns) {
                 const next = index.byId.get(`${returned.file}:${returned.start}`);
                 if (!next) continue;
-                // `return { a: v }`: v is where `.a` came from, not `.b`; asked
-                // about `.a` or the whole result, it is v itself.
-                if (returned.into !== undefined && held !== undefined && held !== returned.into) continue;
-                // `return v.a`: what came back is `.a` of v, whichever part
-                // of the result we were asked about.
-                const nextHeld = returned.from ?? (returned.into !== undefined ? undefined : held);
                 // `return f(x)`: what came back is f's result at that call, so f
                 // is entered through it. `return v` (or an older graph): v itself.
                 const calls = returnedCalls(node, returned);
-                if (calls.size > 0) walk(next, depth + 1, "<- returns ", false, inner, undefined, calls, nextHeld, { returned });
-                if (calls.size === 0 || returned.direct || untold(returned)) walk(next, depth + 1, "<- returns ", false, inner, undefined, undefined, nextHeld, { returned });
+                for (const nextHeld of heldIn(returned, held)) {
+                    if (calls.size > 0) walk(next, depth + 1, "<- returns ", false, inner, undefined, calls, nextHeld, { returned });
+                    if (calls.size === 0 || returned.direct || untold(returned)) walk(next, depth + 1, "<- returns ", false, inner, undefined, undefined, nextHeld, { returned });
+                }
             }
         }
     }

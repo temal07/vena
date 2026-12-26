@@ -223,19 +223,27 @@ Early and under active development.
 - scope resolution with forward references;
 - cross-file import linking through re-export chains and tsconfig/jsconfig `paths` aliases;
 - data flow within and across functions (argument → parameter → return → call site), where each value comes back out only through the call it went in by;
+- arrow functions, including ones that return an expression directly (`(x) => x.id`);
 - classes:
   - method calls resolved by receiver, where the receiver's class can be known;
+  - calls on a value typed as an interface or abstract class, which reach the method in every class that implements it (marked `~inferred` when there is more than one);
   - instance fields (`this.x = y`);
   - constructors through `new` and `super`;
   - all of the above for classes imported from other files;
+- plain objects: a value written onto one (`o.k = v`) is stored in it, including objects whose type is imported;
 - what arrives at each step (the value itself, a property of it, the value stored inside something, or a call's result), and which property;
-- the conditions a value moves under (`if`, `&&`, early returns);
+- values inside objects, followed by property path: a value stored at `o.auth.url` comes back out only through a read of `.auth.url` (or of `o` as a whole), through destructuring (`const { url } = …`), spreads (`{ ...{ k: v } }`), returns (`return o.auth`) and returned objects (`return { auth }`), up to 4 properties deep;
+- the conditions a value moves under (`if`, `&&`, early returns), kept apart from the values themselves: in `return x ? a : b`, `x` only decides which one comes back;
 - forward and backward tracing with `vena-trace`: a readable layout and a flow diagram in the browser for people, and a plain layout for agents;
 - the real values each step held when your tests ran (`--values`, with `bun test`).
 
 **Not yet:**
 - CommonJS `require()` / `module.exports`: those files are analysed but not linked to each other.
 - Method calls on untyped plain-JS objects are often left unresolved.
+- Functions passed around as values (`handlers.onSave(x)`, a callback parameter `f(v)`) are not followed into the function.
+- Values put into a collection by a method (`xs.push(v)`, `map.set(k, v)`) and `.then` callbacks aren't followed.
+- An array is one box: reading any element of `[a, b]` gives both `a` and `b`.
+- Classes declared inside a function, and values that alias each other through a parameter (`fill(p)` writing into `p`).
 
 **Next:**
 - real values from other test runners (Node, Vitest, Jest).

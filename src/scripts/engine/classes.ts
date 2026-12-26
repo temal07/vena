@@ -2,6 +2,7 @@
  * Classes: methods, fields and `this`, and working out which class an
  * expression is an instance of, so `o.m(x)` reaches the right method.
  */
+import { pathOfKeys } from "./paths";
 import { BUILTIN_METHODS, KNOWN_GLOBALS } from "../globals";
 import type { Binding, ForeignReceiver, Results, Scope } from "../types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
@@ -363,9 +364,11 @@ function fieldOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null
 function objectWritten(left: TSESTree.MemberExpression, chain: Scope[], thisCls: number | null): Feed | undefined {
     let root: TSESTree.Node = left;
     let key: string | undefined;
+    const keys: (string | undefined)[] = [];   // outermost first
     while (root.type === "MemberExpression" || root.type === "TSNonNullExpression") {
         if (root.type === "TSNonNullExpression") { root = root.expression; continue; }
         key = root.computed ? undefined : fieldNameOf(root.property);
+        keys.unshift(key);
         root = root.object;
     }
     if (root.type !== "Identifier") return undefined;
@@ -376,6 +379,8 @@ function objectWritten(left: TSESTree.MemberExpression, chain: Scope[], thisCls:
     const fed = feedOf(holder, false);
     fed.shape = "contained";
     if (key !== undefined) fed.into = key;
+    const path = pathOfKeys(keys);
+    if (path !== undefined) fed.intoPath = path;
     return fed;
 }
 
