@@ -375,7 +375,9 @@ function objectWritten(left: TSESTree.MemberExpression, chain: Scope[], thisCls:
     // A class instance's fields are resolveFields' own business.
     if (classOfExpr(root, chain, thisCls) !== undefined) return undefined;
     const holder = lookup(root.name, chain);
-    if (!holder || (holder.kind !== "variable" && holder.kind !== "param")) return undefined;
+    // An imported object (`state.onTrace = hook`) is written where it is
+    // declared: analyse points the feed there.
+    if (!holder || (holder.kind !== "variable" && holder.kind !== "param" && !(holder.kind === "import" && !holder.typeOnly))) return undefined;
     const fed = feedOf(holder, false);
     fed.shape = "contained";
     if (key !== undefined) fed.into = key;
@@ -491,4 +493,51 @@ export function resolveSite(site: CallSite): MethodAnswer {
         ? resolveMethod(site)
         : { callee: lookup(site.name, site.chain), external: false };
     return site.resolved;
+}
+
+/**
+ * A call that reaches no function or method of its own — `h.fn(x)`, `f(v)`
+ * with `f` a parameter, `this.handler(v)`, `handlers[k](x)` — goes through a
+ * value: what holds it, and at which properties of that. Undefined for a call
+ * that isn't one: a built-in method (`xs.push(x)`), a global, a class, or a
+ * callee that is itself a call (`make()(x)`).
+ */
+export function valueCalleeOf(site: CallSite): { holder: Binding; path: string[]; open?: true } | undefined {
+    if (!site.callee) return undefined;
+    let node: TSESTree.Node = site.callee;
+    const keys: (string | undefined)[] = [];   // outermost first
+    while (node.type === "MemberExpression" || node.type === "TSNonNullExpression" || node.type === "ChainExpression") {
+        if (node.type !== "MemberExpression") { node = node.expression; continue; }
+        keys.unshift(node.computed
+            ? (node.property.type === "Literal" && typeof node.property.value === "string" ? node.property.value : undefined)
+            : fieldNameOf(node.property));
+        node = node.object;
+    }
+    const last = keys[keys.length - 1];
+    if (keys.length > 0 && last !== undefined && BUILTIN_METHODS.has(last)) return undefined;
+    // Known keys only: past a computed one, any function under the rest.
+    const known = (from: (string | undefined)[]): { path: string[]; open?: true } => {
+        const i = from.indexOf(undefined);
+        return i < 0 ? { path: from as string[] } : { path: from.slice(0, i) as string[], open: true };
+    };
+    if (node.type === "ThisExpression") {
+        const first = keys.shift();
+        if (first === undefined || site.thisClass === null) return undefined;
+        const field = existingField(site.thisClass, first);
+        return field ? { holder: field, ...known(keys) } : undefined;
+    }
+    if (node.type !== "Identifier") return undefined;
+    if (KNOWN_GLOBALS.has(node.name)) return undefined;
+    const holder = lookup(node.name, site.chain);
+    if (!holder || holder.kind === "class" || holder.kind === "type") return undefined;
+    // `f(x)` with f a function is an ordinary call.
+    if (holder.kind === "function" && keys.length === 0) return undefined;
+    // `o.cb(x)` with o an instance: the field, when its class has one.
+    const cls = keys.length > 0 ? classOfExpr(node, site.chain, site.thisClass) : undefined;
+    if (cls !== undefined) {
+        const first = keys[0];
+        const field = first === undefined ? undefined : existingField(cls, first);
+        return field ? { holder: field, ...known(keys.slice(1)) } : undefined;
+    }
+    return { holder, ...known(keys) };
 }

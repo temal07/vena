@@ -42,6 +42,8 @@ export type TraceStep = {
     /** What the hop went through: the edge (its occurrences), or a function's
      *  `return` — which lines, under which conditions. Absent on the start. */
     via?: Via;
+    /** With `functionValues`: this function is the value traced, not its result. */
+    asValue?: true;
 };
 
 /** How a step was reached: an edge, or a `return`. */

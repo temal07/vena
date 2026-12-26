@@ -38,6 +38,7 @@ export function collectVariables(
     state.pendingCallees = [];
     state.pendingTargets = [];
     state.placeholderCount = 0;
+    state.slotCount = 0;
     state.currentCallee = null;
     state.classStack = [];
     state.thisClass = null;
@@ -73,6 +74,7 @@ export function collectVariables(
         deferredMethodUses: [],
         deferredMemberReads: [],
         deferredMemberWrites: [],
+        valueCalls: [],
         topLevel: new Map(),
         exports: new Map(),
         reExports: [],

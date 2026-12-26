@@ -3,14 +3,15 @@
  * `new C(x)`, `o.m(x)`), which match arguments to parameters.
  */
 import { TSESTree } from "@typescript-eslint/typescript-estree";
-import type { Binding, ParamSlot, Results, Scope } from "../../types";
+import type { Binding, ParamSlot, Results, Scope, Use } from "../../types";
 import { declareField, receiverOf, STORING_METHODS, thisFieldOf, throughWriteTarget, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf, makeBinding, placeholder } from "../scope";
 import { stampedFeeds, markReturn } from "../shapes";
 import { type CallSite, state } from "../state";
 import { trace } from "../trace-hook";
-import { feedOf, makeUse } from "../uses";
+import { attachUse, feedOf, makeUse } from "../uses";
+import { conditionsHere } from "../conditions";
 import { collectPatternNames, walkVariables } from "../walk";
 
 // Functions: declaration, expression, arrow.
@@ -41,19 +42,32 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
             funcBinding = state.currentFeedTargets[0];
         }
     }
+    // A function nothing names (`{ fn: (x) => … }`, `apply((x) => …)`,
+    // `return (x) => …`) is a value like any other: it gets a node of its own,
+    // and goes wherever the expression it is in goes, so a call through
+    // whatever ends up holding it can find it (see functionValues).
+    // `const f = () => …` needs none: f is the function.
+    if (!funcBinding && node.type !== "FunctionDeclaration") {
+        funcBinding = anonymousFunction(node, results);
+    } else if (ownName) {
+        flowsAsValue(ownName, node);
+    }
 
     // Build a parameter list with type Binding, THIS is the list that
     // needs to be separate from the stack list. 
     // Fill in the param list 
     const paramDeclarations: Binding[] = [];
     const slots: ParamSlot[] = [];
-    for (const param of node.params) {
+    // `function f(this: T, x)`: `this` is a type annotation, not a parameter —
+    // the first argument goes to `x`.
+    const params = node.params.filter((p) => !(p.type === "Identifier" && p.name === "this"));
+    for (const param of params) {
         const before = paramDeclarations.length;
         collectPatternNames(param, paramDeclarations, "param", "N/A");
         slots.push(slotOf(param, paramDeclarations.slice(before)));
     }
     // `...rest` takes every argument from its position on (gap 25).
-    const restNode = node.params[node.params.length - 1];
+    const restNode = params[params.length - 1];
     if (restNode?.type === "RestElement" && restNode.argument.type === "Identifier") {
         const restStart = restNode.argument.range[0];
         const restParam = paramDeclarations.find((p) => p.start === restStart);
@@ -130,6 +144,35 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
     state.inReturnStatement = false;
 }
 
+/** The node for a function nothing names, and its use as a value. */
+function anonymousFunction(node: TSESTree.FunctionExpression | TSESTree.ArrowFunctionExpression, results: Results): Binding {
+    const binding = makeBinding({ name: "(anonymous)", loc: node.loc, range: node.range }, "declaration", "function", "N/A");
+    // Not in any scope: nothing can look it up by name. A node only when it
+    // goes somewhere — `xs.map((x) => …)`'s callback is the call's business.
+    if (flowsAsValue(binding, node)) results.declarations.push(binding);
+    return binding;
+}
+
+/**
+ * The function expression `node` read as a value, where it stands: stored in
+ * an object, passed as an argument, returned. A callback whose items the walk
+ * already hands out (`xs.map((x) => …)`) is the call's business, not a value.
+ */
+function flowsAsValue(binding: Binding, node: TSESTree.Node): boolean {
+    const parent = state.ancestors[state.ancestors.length - 2];
+    if (parent?.type === "CallExpression" && (parent.arguments as TSESTree.Node[]).includes(node) &&
+        parent.callee.type === "MemberExpression" && !parent.callee.computed &&
+        parent.callee.property.type === "Identifier" && ITEM_PARAMS[parent.callee.property.name] !== undefined) return false;
+    const use: Use = { name: binding.name, line: node.loc?.start.line ?? -1, start: node.range[0], file: state.currentFile };
+    markReturn(use);
+    if (state.currentFeedTargets.length > 0) use.feeds = stampedFeeds(state.currentFeedTargets);
+    if (!use.feeds && !state.inReturnStatement) return false;
+    const when = conditionsHere();
+    if (when.length > 0) use.when = when;
+    attachUse(binding, use, state.inReturnStatement, state.currentFunction);
+    return true;
+}
+
 // Arguments need to feed the parameters, i.e., 
 // args and params must match 
 
@@ -201,6 +244,12 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
         calleeName = node.callee.property.type === "PrivateIdentifier"
             ? `#${node.callee.property.name}`
             : node.callee.property.name;
+    } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression" && node.callee.computed) {
+        // `handlers["a"](x)`, `handlers[k](x)`: no method to look up, but a
+        // call through a value all the same (see valueCalleeOf).
+        calleeName = node.callee.property.type === "Literal" && typeof node.callee.property.value === "string"
+            ? node.callee.property.value
+            : "[]";
     } else if (node.callee.type === "Super") {
         const cls = state.classStack[state.classStack.length - 1];
         const parent = cls === undefined ? undefined : state.classSupers.get(cls);
@@ -238,6 +287,8 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             chain: superChain ?? chainOf(stack),
             receiver: node.callee.type === "MemberExpression" ? receiverOf(node.callee.object) : undefined,
             thisClass: state.thisClass,
+            callee: node.callee,
+            line: node.loc.start.line,
         };
 
         let save;
@@ -311,12 +362,21 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             } finally {
                 if (items.length > 0) state.itemCalls.pop();
             }
+            // `handlers[k](x)`: the key only picks which function is called.
+            if (node.callee.computed) {
+                const saved = state.currentFeedTargets;
+                state.currentFeedTargets = [];
+                walkVariables(node.callee.property, results, stack);
+                state.currentFeedTargets = saved;
+            }
             // The method name is a use too, but of whatever *method* the call
             // resolves to — not of anything in scope that shares the name,
             // which is how `Bun.file()` used to record a use of a local
             // `file`. So it is built here and resolved with the call.
-            const property = node.callee.property as TSESTree.Identifier;
-            const use = makeUse(property);
+            const property = node.callee.property;
+            const use = node.callee.computed
+                ? { name: calleeName, line: property.loc.start.line, start: property.range[0], file: state.currentFile }
+                : makeUse(property);
             markReturn(use, "result");
             if (state.currentFeedTargets.length > 0) {
                 use.feeds = stampedFeeds(state.currentFeedTargets, "result");

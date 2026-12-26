@@ -94,6 +94,8 @@ test("a call that is a statement on its own", () => {
 test("calling the value itself, and passing to new", () => {
     expect(howOf(`function f(cb, opts) { cb(1).then(() => {}); new Client(opts); }`)).toEqual([
         'cb@1: (1) .then(fn) → statement',
+        // The callback is a value too, handed to `.then`.
+        '(anonymous)@1: -',
         'opts@1: passed new Client',
     ]);
 });

@@ -3,7 +3,7 @@
  * every file, link imports across files, flatten declarations into nodes and
  * turn feeds into edges.
  */
-import { argLanding, argTargets, attachUse, carryLanding, collectVariables, landed, withShape, relativeSpecifierResolver, type SpecifierResolver } from "../engine";
+import { argLanding, argTargets, attachUse, carryLanding, collectVariables, landed, withShape, relativeSpecifierResolver, SLOT_BASE, type SpecifierResolver } from "../engine";
 import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
 import type { Binding, ForeignReceiver, Graph, GraphEdge, GraphNode, Guard, Occurrence, Results, Use } from "../types";
@@ -12,6 +12,7 @@ import { dirname, isAbsolute, join, resolve } from "path";
 import { allowsJsx, isProjectSource } from "./files";
 import { aliasCandidates, readPathsConfig } from "./config";
 import { resolveExportedName, resolveImport } from "./imports";
+import { functionValues } from "./function-values";
 
 export { allowsJsx, isProjectSource } from "./files";
 export { aliasCandidates, parseJsonc } from "./config";
@@ -501,7 +502,11 @@ export async function analyse(projectDir: string): Promise<{
     if (aroundFeeds.has(key)) return around.map((e) => carryLanding(withShape(e, fed.shape), fed));
     const fallback = deferredFallbacks.get(key);
     if (!fallback) return [fed];
-    return fallback.flatMap(expandDeferred).map((e) => ({ ...carryLanding(withShape(e, fed.shape), fed), inferred: true }));
+    // A slot (see function-values.ts) is no guess: the call is through a value.
+    return fallback.flatMap(expandDeferred).map((e) => ({
+      ...carryLanding(withShape(e, fed.shape), fed),
+      inferred: e.start >= SLOT_BASE ? e.inferred === true || fed.inferred === true : true,
+    }));
   };
 
   for (const fileResults of Object.values(treeResults)) {
@@ -566,6 +571,9 @@ export async function analyse(projectDir: string): Promise<{
   // Draw an edge owning declaration -> fed declaration for each one, keeping
   // every use site that contributed to it so clicking the edge can show the code.
   const nodeIds = new Set(graph.nodes.map((n) => n.id));
+  // A write into an imported object lands on the object where it is declared.
+  const importedAs = new Map<string, string>();
+  for (const [binding, real] of linkedImports) importedAs.set(nodeId(binding.file, binding.start), nodeId(real.file, real.start));
   const edgesByKey = new Map<string, GraphEdge>();
   // Gap 18: an edge is only "inferred" if *every* use behind it was. One proven
   // use is enough to make the edge real, so this ANDs rather than ORs — tracked
@@ -578,7 +586,8 @@ export async function analyse(projectDir: string): Promise<{
       // reads foo once and flows into both — so this is a list, and each
       // entry becomes its own edge from the same use site.
       for (const fed of use.feeds) {
-        const target = nodeId(fed.file, fed.start);
+        const fedId = nodeId(fed.file, fed.start);
+        const target = fed.shape === "contained" ? importedAs.get(fedId) ?? fedId : fedId;
         // the fed declaration may have been filtered out (e.g. an import);
         // only keep edges where both ends are real graph nodes.
         if (!nodeIds.has(target)) continue;
@@ -602,6 +611,7 @@ export async function analyse(projectDir: string): Promise<{
         if (fed.intoPath !== undefined) occurrence.intoPath = fed.intoPath;
         if (fed.from !== undefined) occurrence.from = fed.from;
         if (fed.fromPath !== undefined) occurrence.fromPath = fed.fromPath;
+        if (fed.fallbackOf !== undefined) occurrence.fallbackOf = fed.fallbackOf;
         if (fed.change) occurrence.change = changeText(use.file, fed.change);
         if (use.when) occurrence.when = whenText(use.file, use.when);
         edge.occurrences.push(occurrence);
@@ -621,6 +631,9 @@ export async function analyse(projectDir: string): Promise<{
     if (shapes.size === 1 && only !== "same") edge.shape = only;
   }
   graph.edges.push(...edgesByKey.values());
+
+  // Step 5: calls made through a value, now that the whole graph exists.
+  functionValues(graph, Object.values(treeResults).flatMap((r) => r.valueCalls), (holder) => linkedImports.get(holder));
 
   // Imports, so an address can name data by the name a file imports it as.
   graph.imports = [];

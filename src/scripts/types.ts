@@ -28,6 +28,23 @@
  *                   parameter property (`constructor(private x)`), or the
  *                   first `this.x =` write when neither exists.
  */
+/** A call made through a value; see `Results.valueCalls`. */
+export type ValueCall = {
+    file: string;
+    /** Start offset of the call. */
+    call: number;
+    /** What holds the function: this declaration, at these properties of it
+     *  (`h.fn` is h at `fn`). A computed key ends the path. */
+    holder: Binding;
+    path: string[];
+    /** A computed key followed the path (`handlers[k](x)`): any property there. */
+    open?: true;
+    /** Where each argument went meanwhile: a slot node per argument. */
+    args: { argIndex: number; key?: string; slot: Binding }[];
+    /** `o.m(x)`'s result, held by a slot node of its own until then. */
+    result?: Binding;
+};
+
 /** One way a `return` hands a value back; see `Binding.returns`. */
 export type ReturnWay = { into?: string; from?: string; computed?: true };
 
@@ -40,6 +57,10 @@ export type Kind = "function" |
     "catch" |
     "import" |
     "field" |
+    /** Engine and analyse only, gone from the finished graph: one argument
+     *  (or the result) of a call made through a value (`h.fn(x)`, `f(v)` with
+     *  `f` a parameter), until the functions that value can hold are found. */
+    "slot" |
     /** A runtime global holding data (`process`, `window`, `localStorage`):
      *  one node for the whole project, with no file or line of its own. */
     "global"
@@ -129,6 +150,8 @@ export interface Binding {
      *  On a getter, its return type's. Resolved to a class only when used as a
      *  receiver — the name may be an interface or alias, which names none. */
     typeName?: string;
+    /** A `get x()`: reading `o.x` is a call of it (see functionValues). */
+    getter?: true;
     /** For `kind: "type"`, a function type (`type H = (c: Ctx) => …`): the
      *  class each of its parameters names, by position, as `typeName` would. */
     fnParamTypes?: (string | undefined)[];
@@ -232,6 +255,9 @@ export interface Use {
         shape?: FlowShape;
         /** `contained` under this property of the target (`{ body: data }`). */
         into?: string;
+        /** The pass-through guess for a call made through a value, starting at
+         *  this offset: dropped once the functions it calls are found. */
+        fallbackOf?: number;
         /** `contained`: every property it is under, outermost first, when
          *  that's more than one (`{ top: { mid: x } }` gives `top.mid`). A
          *  last `*` says a computed key follows: somewhere under the rest. */
@@ -495,6 +521,10 @@ export interface Results {
      * absent for an indexed write. `around` is where the assignment's value
      * goes besides — the enclosing targets, already expanded within the file.
      */
+    /** Calls made through a value: `h.fn(x)`, `f(v)` with `f` a parameter,
+     *  `this.handler(v)`. Which functions they reach is found once the whole
+     *  graph exists (see functionValues in analyse). */
+    valueCalls: ValueCall[];
     deferredMemberWrites: {
         receiver: ForeignReceiver; member?: string; file: string; id: number; around: NonNullable<Use["feeds"]>;
         /** `o.k = v` read as a plain object's (see objectWritten): used when
@@ -541,6 +571,8 @@ export type Occurrence = {
     into?: string;
     /** Every property it lands under, when more than one; see `Use.feeds`. */
     intoPath?: string;
+    /** Analyse only; see `Use.feeds`. */
+    fallbackOf?: number;
     /** The target receives this property of the source. */
     from?: string;
     /** Every property it receives, when more than one; see `Use.feeds`. */

@@ -12,3 +12,4 @@ export { attachUse } from "./uses";
 export { strongerShape, withShape, carryLanding, landed } from "./shapes";
 export { collectVariables } from "./collect";
 export { collectPatternNames } from "./walk";
+export { SLOT_BASE } from "./calls";
