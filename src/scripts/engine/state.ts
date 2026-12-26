@@ -123,7 +123,7 @@ export type EngineState = {
     memberWrites: MemberWrite[];
     /** Gap 20: member writes whose receiver's class is in another file. Their
      *  enclosing targets are expanded once the file's placeholders are answered. */
-    pendingForeignWrites: { receiver: ForeignReceiver; member?: string; id: number; fallback: Binding[]; fallbackInferred: boolean }[];
+    pendingForeignWrites: { receiver: ForeignReceiver; member?: string; id: number; fallback: Binding[]; fallbackInferred: boolean; plain?: Feed }[];
     /** Functions declared as a function type — `const h: H = (c) => …`,
      *  `return (c) => …` from a function returning `H` — and that type's name. */
     functionTypeOf: WeakMap<TSESTree.Node, string>;

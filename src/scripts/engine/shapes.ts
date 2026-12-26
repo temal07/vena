@@ -3,7 +3,7 @@
  * the value stored inside something (contained), a call's result, or something
  * computed from it, and the expression that changes it.
  */
-import type { Binding, FlowShape } from "../types";
+import type { Binding, FlowShape, Use } from "../types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { fieldNameOf } from "./classes";
 import { type Feed, state } from "./state";
@@ -18,7 +18,7 @@ export function strongerShape(a: FlowShape | undefined, b: FlowShape | undefined
 }
 
 /** How a read reaches the place it lands. See `flowHere`. */
-type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string; under?: string; wholeResult?: boolean; atDeclarator?: boolean };
+type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string; under?: string; wholeResult?: boolean; atDeclarator?: boolean; atReturn?: boolean };
 
 /**
  * The properties read in a row from the value at the top of `ancestors`,
@@ -65,6 +65,9 @@ function keyName(prop: TSESTree.Property): string | undefined {
  * than guessed; and `change`, the expression that lands, when it computes
  * something new (step 3: shown in traces).
  */
+/** Wrappers that hand their operand on unchanged. */
+const PASS_ALONG = new Set(["AwaitExpression", "TSNonNullExpression", "TSAsExpression", "TSSatisfiesExpression", "TSTypeAssertion", "ChainExpression"]);
+
 function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
     let shape = start;
     let candidate: string | undefined;   // key of the property just crossed
@@ -152,14 +155,24 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                 // `const { b } = f(x)`: the declarator gets f's whole result.
                 if (wasPure && shape === "result") return { ...landing(child, shape), wholeResult: true, atDeclarator: true };
                 return { ...landing(child, shape), atDeclarator: true };
-            case "PropertyDefinition":
+            // What a `return` (or an arrow's expression body) hands back.
             case "ReturnStatement":
+            case "ArrowFunctionExpression":
+                return { ...landing(child, shape), atReturn: true };
+            case "PropertyDefinition":
             case "ExportDefaultDeclaration":
             case "AssignmentPattern":
-            case "ArrowFunctionExpression":
                 return landing(child, shape);
             case "AssignmentExpression":
-                if (parent.right === child) return landing(child, shape);
+                if (parent.right === child) {
+                    // `return (c ||= v)`: the assignment's value is v, and the
+                    // return hands that back too.
+                    let j = i - 2;
+                    while (j >= 0 && PASS_ALONG.has(state.ancestors[j]!.type)) j--;
+                    const above = state.ancestors[j]?.type;
+                    const atReturn = above === "ReturnStatement" || above === "ArrowFunctionExpression";
+                    return atReturn ? { ...landing(child, shape), atReturn } : landing(child, shape);
+                }
                 return landing(parent, strongerShape(shape, "computed"));
             // The same value, passed along.
             case "AwaitExpression":
@@ -370,10 +383,16 @@ export function stampedFeeds(targets: Binding[], start?: FlowShape): Feed[] | un
 }
 
 /**
- * Inside a `return`: the property of the returned object the read being walked
- * is stored under (`return { a: x }` gives `a`), if it is one property of an
- * object written right there.
+ * Inside a `return`, note on `use` how the result holds the value being read:
+ * `returnInto` for `return { a: x }` (the result holds x under `.a`), and
+ * `returnFrom` for `return x.a` (the result is `.a` of x, not all of x).
  */
-export function returnKeyHere(start?: FlowShape): string | undefined {
-    return state.inReturnStatement ? flowHere(start).under : undefined;
+export function markReturn(use: Use, start?: FlowShape): void {
+    if (!state.inReturnStatement) return;
+    const land = flowHere(start);
+    // Only what lands at the return itself: in `return f(o.a)` the result is
+    // f's, not `.a` of o.
+    if (!land.atReturn) return;
+    if (land.under !== undefined) use.returnInto = land.under;
+    if (land.shape === "part" && land.from !== undefined) use.returnFrom = land.from;
 }

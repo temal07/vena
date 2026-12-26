@@ -456,8 +456,10 @@ export function resolveFields(results: Results): Map<number, Feed[]> {
         const receiver = field ? undefined : foreignOf(write.left.object, write.chain, write.thisClass);
         if (receiver) {
             // Answered in analyse.ts; the placeholder stays until then.
+            const plain = objectWritten(write.left, write.chain, write.thisClass);
             state.pendingForeignWrites.push({
                 receiver, id: write.id, fallback: write.fallback, fallbackInferred: write.fallbackInferred,
+                ...(plain && { plain }),
                 ...(!write.left.computed && { member: fieldNameOf(write.left.property) }),
             });
             continue;

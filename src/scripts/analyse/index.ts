@@ -462,7 +462,9 @@ export async function analyse(projectDir: string): Promise<{
         field = holder && fieldOfClass(holder, d.receiver.path[d.receiver.path.length - 1]!);
       }
       if (field) deferredFeedResolutions.set(key, [field]);
-      aroundFeeds.set(key, d.around);
+      // No class behind `o`'s type (an imported object type): a plain object,
+      // which now holds the value under `.k`.
+      aroundFeeds.set(key, d.plain && !field && !cls ? [d.plain, ...d.around] : d.around);
     }
   }
 

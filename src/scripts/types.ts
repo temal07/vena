@@ -166,6 +166,9 @@ export interface Binding {
          *  property of a new object (`return { a: v }`): the result holds it
          *  only under `.a`. Absent: the result is it, or holds it some other way. */
         into?: string,
+        /** Set when every `return` that hands it back returns this one property
+         *  of it (`return o.a`): the result is `.a` of it, not all of it. */
+        from?: string,
         /** Each `return` that hands it back: its line, and the conditions it
          *  runs under (see `Use.when`) — ranges in the engine, text in the graph. */
         at?: { line: number; when?: Guard[] | string[] }[],
@@ -188,6 +191,9 @@ export interface Use {
     /** Engine only, removed when the use is attached: inside a `return`, the
      *  property of the returned object this use is stored under. */
     returnInto?: string;
+    /** Engine only, removed when the use is attached: inside a `return`, the
+     *  property of this value that is returned (`return o.a` gives `a`). */
+    returnFrom?: string;
     name: string;
     file: string;
     line: number;
@@ -482,7 +488,12 @@ export interface Results {
      * absent for an indexed write. `around` is where the assignment's value
      * goes besides — the enclosing targets, already expanded within the file.
      */
-    deferredMemberWrites: { receiver: ForeignReceiver; member?: string; file: string; id: number; around: NonNullable<Use["feeds"]> }[];
+    deferredMemberWrites: {
+        receiver: ForeignReceiver; member?: string; file: string; id: number; around: NonNullable<Use["feeds"]>;
+        /** `o.k = v` read as a plain object's (see objectWritten): used when
+         *  `o`'s type turns out to be no class, e.g. an imported object type. */
+        plain?: NonNullable<Use["feeds"]>[number];
+    }[];
     /** Gap 20: the file's top-level names — classes, imports, variables — so
      *  a type name read in this file can be found from another. */
     topLevel: Map<string, Binding>;
