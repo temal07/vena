@@ -278,6 +278,9 @@ export type MethodAnswer = {
     importReceiver?: Binding;
     /** Gap 20: `o.m()` with `o`'s class in another file, reached this way. */
     foreignReceiver?: ForeignReceiver;
+    /** With a receiver typed by an interface of this file: the method the
+     *  call reached before interfaces resolved — one of that name in scope. */
+    fallbackCallee?: Binding;
 };
 
 /**

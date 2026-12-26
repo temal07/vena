@@ -77,6 +77,22 @@ function resolveMethod(site: CallSite): MethodAnswer {
         receiver.kind === "name" ? { type: "Identifier", name: receiver.name } as TSESTree.Identifier : receiver.node,
         site.chain, site.thisClass);
     if (typed !== undefined) return { callee: methodOfClass(typed, methods), external: false };
+    // Typed by an interface (or type) of this file: every class implementing
+    // it, once analyse can see them all. Until then, and if none does, the
+    // call reaches what it always did — the one method of that name in scope.
+    if (receiver.kind !== "this") {
+        const ref = refOfExpr(
+            receiver.kind === "name" ? { type: "Identifier", name: receiver.name } as TSESTree.Identifier : receiver.node,
+            site.chain, site.thisClass, true);
+        if (ref && "localType" in ref) {
+            const fallbackCallee = methods.length === 1 && !BUILTIN_METHODS.has(site.name) ? methods[0] : undefined;
+            return {
+                external: false, unresolved: true,
+                foreignReceiver: { kind: "typeImport", imp: ref.localType, path: [] },
+                ...(fallbackCallee && { fallbackCallee }),
+            };
+        }
+    }
     // Its class is in another file. An imported class or instance named
     // directly (`C.m()`, `env.m()`) is gap 25's case, below.
     if (receiver.kind !== "this") {
@@ -246,8 +262,9 @@ function getterOf(cls: number, name: string): Binding | undefined {
     return methodOfClass(cls, getters.map((m) => m.binding));
 }
 
-/** What a receiver holds: a class in this file, or one in another (gap 20). */
-type ReceiverRef = { cls: number } | { foreign: ForeignReceiver };
+/** What a receiver holds: a class in this file, or one in another (gap 20) —
+ *  or, asked for a method call, an interface or type of this file. */
+type ReceiverRef = { cls: number } | { foreign: ForeignReceiver } | { localType: Binding };
 
 /** An import of this project's code that can name a class or hold an instance. */
 function importsOurs(binding: Binding): boolean {
@@ -256,10 +273,11 @@ function importsOurs(binding: Binding): boolean {
 
 /** What a type name names: a class of this file, an imported one (decided once
  *  the import links), or — for an interface, an alias, nothing — no class. */
-function refOfTypeName(name: string): ReceiverRef | undefined {
+function refOfTypeName(name: string, types = false): ReceiverRef | undefined {
     const found = state.fileScope ? lookup(name, [state.fileScope]) : undefined;
     if (found?.kind === "class") return { cls: found.start };
     if (found && importsOurs(found)) return { foreign: { kind: "typeImport", imp: found, path: [] } };
+    if (types && found?.kind === "type") return { localType: found };
     return undefined;
 }
 
@@ -281,28 +299,29 @@ function refOfContextType({ alias, index }: { alias: string; index: number }): R
  * or a field or getter of such a value. Undefined whenever it can't be sure:
  * a missing edge, never one onto an unrelated class's member of the same name.
  */
-function refOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null): ReceiverRef | undefined {
+function refOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null, types = false): ReceiverRef | undefined {
     switch (expr.type) {
         case "ThisExpression":
             return thisCls === null ? undefined : { cls: thisCls };
         case "TSNonNullExpression":
         case "ChainExpression":
-            return refOfExpr(expr.expression, chain, thisCls);
+            return refOfExpr(expr.expression, chain, thisCls, types);
         case "Identifier": {
             const found = lookup(expr.name, chain);
             if (!found) return undefined;
             if (importsOurs(found)) return { foreign: { kind: "valueImport", imp: found, path: [] } };
-            if (found.typeName) return refOfTypeName(found.typeName);
+            if (found.typeName) return refOfTypeName(found.typeName, types);
             return found.contextType ? refOfContextType(found.contextType) : undefined;
         }
         case "MemberExpression": {
             if (expr.computed) return undefined;
             const name = fieldNameOf(expr.property);
+            // Only the last step may be a type: a field of an interface isn't known.
             const holder = name === undefined ? undefined : refOfExpr(expr.object, chain, thisCls);
-            if (!holder || name === undefined) return undefined;
+            if (!holder || name === undefined || "localType" in holder) return undefined;
             if ("foreign" in holder) return { foreign: { ...holder.foreign, path: [...holder.foreign.path, name] } };
             const typeName = (existingField(holder.cls, name) ?? getterOf(holder.cls, name))?.typeName;
-            return typeName ? refOfTypeName(typeName) : undefined;
+            return typeName ? refOfTypeName(typeName, types) : undefined;
         }
         default:
             return undefined;
