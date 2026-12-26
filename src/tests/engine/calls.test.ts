@@ -374,7 +374,8 @@ test("review: a declaration in a static block is scoped to the block", () => {
 test("review: a named function expression's name is not visible outside it", () => {
     const l = lookups(`const h = function process(x) {}; process.exit(1);`);
     expect(l.resolved).toBe(0);
-    expect(useCounts(`const g = function fact(n) { return fact(n) }`).fact).toBe(1);
+    // Its own call inside, and the function itself flowing into `g`.
+    expect(useCounts(`const g = function fact(n) { return fact(n) }`).fact).toBe(2);
 });
 
 test("review: this.m() in a plain function keeps the built-in method guard", () => {

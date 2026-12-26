@@ -237,7 +237,8 @@ export function conditionsOf(source: string): string[] {
 export function howOf(source: string): string[] {
     const ast = parse(source, { loc: true, range: true, jsx: true });
     const results = collectVariables(ast as any, "/test.tsx");
-    const uses = results.declarations.flatMap((decl) => decl.uses.map((use) => ({ decl, use })));
+    // A slot (a call through a value, waiting for its functions) is no declaration of the source.
+    const uses = results.declarations.filter((decl) => decl.kind !== "slot").flatMap((decl) => decl.uses.map((use) => ({ decl, use })));
     uses.sort((a, b) => a.use.start - b.use.start);
     return uses.map(({ decl, use }) => {
         const how = use.how;

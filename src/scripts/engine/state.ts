@@ -142,6 +142,8 @@ export type EngineState = {
      *  and gap 19 alike. Shared, because both live in the same `use.feeds` and a
      *  collision would rewrite one call's argument onto the other's parameter. */
     placeholderCount: number;
+    /** Counter behind slot offsets (see SLOT_BASE in calls.ts). */
+    slotCount: number;
     /**
      * The identifier currently being walked as a call's callee, and that call's
      * start offset. The Identifier branch stamps the offset onto the use, which is
@@ -204,6 +206,7 @@ export const state: EngineState = {
     resolvedFields: new Map<string, Binding>(),
     chainCache: null,
     placeholderCount: 0,
+    slotCount: 0,
     currentCallee: null,
     onTrace: null,
     traceDepth: 0,
@@ -261,6 +264,9 @@ export type CallSite = {
     /** The class `this` refers to at the call, if any. */
     thisClass: number | null;
     resolved?: MethodAnswer;
+    /** The callee expression, for a call made through a value. */
+    callee?: TSESTree.Node;
+    line?: number;
 };
 
 /**

@@ -1,0 +1,135 @@
+/**
+ * Calls made through a value: `h.fn(x)`, `f(v)` with `f` a parameter,
+ * `this.handler(v)`, `handlers["a"](x)`, a function returned by another. Each
+ * reaches the functions that value can be, found once the graph is built.
+ */
+import { expect, test } from 'bun:test';
+import { type Graph, indexGraph, resolveTarget, traverse } from '../../scripts/query';
+import { graphOf, reach } from './helpers';
+
+const lines = (...l: string[]) => l.join("\n");
+
+test("function values: a function stored in an object, called through it", async () => {
+    const src = lines(
+        "declare function src(): string",                                      // 1
+        "const h = { fn: (x: string) => { const out = x } }",                  // 2
+        "export function run() { const secret = src(); h.fn(secret) }",        // 3
+    );
+    expect(await reach(src, "m.ts:3:secret", "forward")).toContain("out@2");
+    expect(await reach(src, "m.ts:2:out", "backward")).toContain("secret@3");
+});
+
+test("function values: a callback passed in, stored in a field, or returned", async () => {
+    const field = lines(
+        "declare function src(): string",
+        "class S { handler: (x: string) => void; constructor(h: (x: string) => void) { this.handler = h } go(v: string) { this.handler(v) } }",
+        "export function run() { const secret = src(); const s = new S((x) => { const out = x }); s.go(secret) }",
+    );
+    expect(await reach(field, "m.ts:3:secret", "forward")).toContain("out@3");
+    const param = lines(
+        "declare function src(): string",
+        "function apply(f: (x: string) => void, v: string) { f(v) }",
+        "export function run() { const secret = src(); apply((x) => { const out = x }, secret) }",
+    );
+    expect(await reach(param, "m.ts:3:secret", "forward")).toContain("out@3");
+    const made = lines(
+        "declare function src(): string",
+        "function make() { return (x: string) => { const out = x } }",
+        "export function run() { const secret = src(); const f = make(); f(secret) }",
+    );
+    expect(await reach(made, "m.ts:3:secret", "forward")).toContain("out@2");
+});
+
+test("function values: a key picks one function; an unknown key, any of them, inferred", async () => {
+    const src = lines(
+        "declare function src(): string",                                                                       // 1
+        "declare const k: string",                                                                              // 2
+        "const handlers: Record<string, (x: string) => void> = { a: (x) => { const outA = x }, b: (y) => { const outB = y } }", // 3
+        "export function one() { const secret = src(); handlers['a'](secret) }",                                // 4
+        "export function any() { const other = src(); handlers[k](other) }",                                    // 5
+    );
+    const one = await reach(src, "m.ts:4:secret", "forward");
+    expect(one).toContain("outA@3");
+    expect(one).not.toContain("outB@3");
+    const anyKey = await reach(src, "m.ts:5:other", "forward");
+    expect(anyKey).toEqual(expect.arrayContaining(["outA@3", "outB@3"]));
+    // Two functions: each is a guess, so a strict trace keeps neither.
+    expect(await reach(src, "m.ts:5:other", "forward", true)).not.toContain("outA@3");
+});
+
+test("function values: only the property called, not its neighbours", async () => {
+    const src = lines(
+        "declare function src(): string",
+        "const h = { fn: (x: string) => { const outFn = x }, gn: (z: string) => { const outGn = z } }",
+        "export function run() { const secret = src(); h.gn(secret) }",
+    );
+    const from = await reach(src, "m.ts:3:secret", "forward");
+    expect(from).toContain("outGn@2");
+    expect(from).not.toContain("outFn@2");
+});
+
+test("function values: the result comes back from the function, and the guess goes", async () => {
+    const src = lines(
+        "declare function src(): string",                                          // 1
+        "const h = { fn: (x: string) => x + '!', none: (x: string) => 1 }",         // 2
+        "export function run() { const secret = src(); const out = h.fn(secret); const n = h.none(secret) }", // 3
+    );
+    const from = await reach(src, "m.ts:3:secret", "forward");
+    expect(from).toContain("out@3");
+    // `none` never hands x back: the pass-through guess is dropped once it is found.
+    expect(from).not.toContain("n@3");
+    // A call through a value nothing is known about still passes through.
+    const unknown = lines(
+        "declare function src(): string",
+        "declare const ext: { go(x: string): string }",
+        "export function run() { const secret = src(); const out = ext.go(secret) }",
+    );
+    expect(await reach(unknown, "m.ts:3:secret", "forward")).toContain("out@3");
+});
+
+test("function values: an object of functions imported from another file", async () => {
+    const { graph, done } = await graphOf({
+        "handlers.ts": "export const handlers = { save: (x: string) => { const outSave = x } }\n",
+        "a.ts": lines(
+            'import { handlers } from "./handlers"',
+            "declare function src(): string",
+            "export function run() { const secret = src(); handlers.save(secret) }",
+        ),
+    });
+    const [start] = resolveTarget(graph as Graph, "a.ts:3:secret");
+    const steps = traverse(graph as Graph, indexGraph(graph as Graph), start!, { strict: true }).steps;
+    await done();
+    expect(steps.map((s) => s.node.name)).toContain("outSave");
+    // The slots that waited for the functions are gone from the graph.
+    expect((graph as Graph).nodes.some((n) => n.kind === "slot")).toBe(false);
+});
+
+test("a `this` parameter is a type, not a parameter: the first argument skips it", async () => {
+    const src = lines(
+        "declare function src(): string",
+        "function f(this: unknown, x: string) { const out = x }",
+        "export function run() { const secret = src(); f(secret) }",
+    );
+    expect(await reach(src, "m.ts:3:secret", "forward")).toContain("out@2");
+});
+
+test("function values: a callback stored in an imported object, called through it in another file", async () => {
+    const { graph, done } = await graphOf({
+        "state.ts": "export const state: { onEvent: ((e: string) => void) | null } = { onEvent: null }\n",
+        "hook.ts": lines(
+            'import { state } from "./state"',
+            "export function setHook(hook: (e: string) => void) { state.onEvent = hook }",
+            "export function emit(detail: string) { state.onEvent?.(detail) }",
+        ),
+        "a.ts": lines(
+            'import { setHook, emit } from "./hook"',
+            "declare function src(): string",
+            "setHook((e) => { const out = e })",
+            "export function run() { const secret = src(); emit(secret) }",
+        ),
+    });
+    const [start] = resolveTarget(graph as Graph, "a.ts:4:secret");
+    const steps = traverse(graph as Graph, indexGraph(graph as Graph), start!).steps;
+    await done();
+    expect(steps.map((s) => `${s.node.name}@${s.node.line}`)).toContain("out@3");
+});

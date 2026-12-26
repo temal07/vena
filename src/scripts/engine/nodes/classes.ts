@@ -121,6 +121,8 @@ export function visitMethodDefinition(node: TSESTree.MethodDefinition | TSESTree
     state.currentFeedsInferred = previousInferred;
     // `get req(): HonoRequest` — reading `x.req` gives a HonoRequest (gap 20).
     if (node.kind === "get") {
+        // Reading it calls it: what is read is its result, never the function.
+        methodBinding.getter = true;
         const typeName = typeNameOf(node.value.returnType);
         if (typeName) methodBinding.typeName = typeName;
     }

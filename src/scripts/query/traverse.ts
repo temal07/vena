@@ -162,6 +162,18 @@ export type TraverseOptions = {
     /** Follow only proven edges, dropping the inferred ones from gap 18. The
      *  answer becomes a guaranteed subset of the truth rather than a guess. */
     strict?: boolean;
+    /** Start holding these properties of the start node (see `held`). */
+    held?: Path;
+    /**
+     * Backward only: looking for the functions the start can be, not for
+     * values. A function is entered only through a call's result, so every
+     * function reached any other way is the value itself, and its steps say
+     * so (`TraceStep.asValue`).
+     */
+    functionValues?: boolean;
+    /** With `functionValues`: past the held properties, any property is the
+     *  value (`handlers[k]`), so a function stored under one counts. */
+    openEnded?: boolean;
 };
 
 export function traverse(
@@ -175,6 +187,7 @@ export function traverse(
     const maxNodes = options.maxNodes ?? DEFAULT_MAX;
 
     const strict = options.strict ?? false;
+    const functionValues = options.functionValues ?? false;
 
     const result: TraceResult = { steps: [], truncated: false, depthLimited: false };
     const visited = new Map<string, Path[]>();
@@ -264,7 +277,8 @@ export function traverse(
         }
         if (paths) paths.push(held);
         else visited.set(key, [held]);
-        result.steps.push({ node, depth, note, revisited: false, inferred, via });
+        result.steps.push({ node, depth, note, revisited: false, inferred, via,
+            ...(functionValues && node.kind === "function" && held.length === 0 && !enteredBy && !node.getter && node.name !== "constructor" && { asValue: true as const }) });
 
         if (depth >= maxDepth) {
             result.depthLimited = true;
@@ -295,6 +309,11 @@ export function traverse(
                         // Stored under a property: ours is inside it.
                         if (rest !== undefined) next = o.into !== undefined ? wrapped(intoOf(o), rest) : rest;
                     }
+                } else if (functionValues && (o.shape === "computed" || (o.into !== undefined && held.length === 0 && !options.openEnded))) {
+                    // Looking for the function the value is: something
+                    // computed isn't one passed along, and a function stored
+                    // in an object is a part of it, not the object.
+                    continue;
                 } else {
                     // Stored under a property: where ours came from only if it
                     // is that one.
@@ -413,7 +432,7 @@ export function traverse(
                     walk(fn, depth + 1, "-> returned by ", false, inCall ? context.slice(0, -1) : context, inCall ?? "any", undefined, nextHeld, { returned });
                 }
             }
-        } else if (node.kind === "function" && node.returns) {
+        } else if (node.kind === "function" && node.returns && !(functionValues && !enteredBy)) {
             // Reached through a call's result: its returns are inside that call.
             // Reached any other way (`const g = fn`), there is no call to be in.
             const inner = enteredBy ? enter(context, node.id, enteredBy) : context;
@@ -431,6 +450,6 @@ export function traverse(
         }
     }
 
-    walk(start, 0, "", false, []);
+    walk(start, 0, "", false, [], undefined, undefined, options.held ?? []);
     return result;
 }

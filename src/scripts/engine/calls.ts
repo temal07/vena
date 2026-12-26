@@ -3,8 +3,8 @@
  * method and field it could reach is known.
  */
 import { KNOWN_GLOBALS } from "../globals";
-import type { Binding, Results } from "../types";
-import { resolveSite } from "./classes";
+import type { Binding, Results, ValueCall } from "../types";
+import { resolveSite, valueCalleeOf } from "./classes";
 import { argLanding, argTargets } from "./params";
 import { lookup } from "./scope";
 import { carryLanding, landed, throughUnknownCall, withShape } from "./shapes";
@@ -26,6 +26,9 @@ import { attachUse, feedOf } from "./uses";
  * ever points outward. Passing through a fallback marks everything beneath it
  * inferred, the same as gap 18 does when the walk passes through directly.
  */
+/** Slot offsets start past any file's length, so no node of the source has one. */
+export const SLOT_BASE = 1_000_000_000;
+
 export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, Feed[]>): void {
     if (
         state.pendingCalls.length === 0 && state.pendingCallees.length === 0 && state.pendingTargets.length === 0 &&
@@ -35,7 +38,19 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
     // Field writes (gap 20) are answered already; their placeholders are
     // rewritten by the same pass as everything else.
     const answers = new Map<number, Feed[]>(fieldAnswers);
-    const deferred: { entry: Results["deferredCallFeeds"][number]; fallback: Binding[] }[] = [];
+    const deferred: { entry: Results["deferredCallFeeds"][number]; fallback: Binding[]; slot?: Binding; call?: number }[] = [];
+    // Calls through a value, by call: found here, answered in analyse.
+    const valueCalls = new Map<number, ValueCall | null>();
+    const valueCallAt = (site: Parameters<typeof valueCalleeOf>[0]): ValueCall | undefined => {
+        let found = valueCalls.get(site.start);
+        if (found === undefined) {
+            const holder = valueCalleeOf(site);
+            found = holder ? { file: state.currentFile, call: site.start, ...holder, args: [] } : null;
+            valueCalls.set(site.start, found);
+            if (found) results.valueCalls.push(found);
+        }
+        return found ?? undefined;
+    };
     for (const call of state.pendingCalls) {
         const { callee, importReceiver, foreignReceiver, fallbackCallee } = resolveSite(call.site);
         const name = call.site.name;
@@ -55,7 +70,12 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
         if (importReceiver) {
             const entry = { callee: importReceiver, member: name, argIndex: call.argIndex, id: call.id, fallback: [], ...(call.key !== undefined && { key: call.key }) };
             results.deferredCallFeeds.push(entry);
-            deferred.push({ entry, fallback: call.fallback });
+            // `handlers.save(x)` with `handlers` an imported object, not a
+            // class: no method will be found, so a slot waits in the fallback.
+            const through = !call.storeTarget ? valueCallAt(call.site) : undefined;
+            const slot = through ? slotFor(call.site) : undefined;
+            if (through && slot) through.args.push({ argIndex: call.argIndex, ...(call.key !== undefined && { key: call.key }), slot });
+            deferred.push({ entry, fallback: call.fallback, ...(slot && { slot, call: call.site.start }) });
             trace("resolve", `call ${importReceiver.name}.${name}(arg ${call.argIndex}) -> imported class, resolved across files later`);
             continue;
         }
@@ -72,6 +92,22 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             continue;
         }
         const params = argTargets(callee, call.argIndex, call.key);
+        // `h.fn(x)`, `f(v)` with f a parameter: the argument waits in a slot
+        // for the functions the value can be, and passes through meanwhile —
+        // which is dropped once they are found.
+        const through = !params && !call.storeTarget && callee?.kind !== "function" && callee?.kind !== "class"
+            ? valueCallAt(call.site)
+            : undefined;
+        if (through) {
+            const slot = slotFor(call.site);
+            through.args.push({ argIndex: call.argIndex, ...(call.key !== undefined && { key: call.key }), slot });
+            answers.set(call.id, [
+                { ...feedOf(slot, false), call: call.site.start },
+                ...call.fallback.map((target) => ({ ...throughUnknownCall(feedOf(target, true)), fallbackOf: call.site.start })),
+            ]);
+            trace("resolve", `call ${name}(arg ${call.argIndex}) -> through a value, resolved once the graph is built`);
+            continue;
+        }
         answers.set(call.id, params
             ? params.map((param) => landed({ ...feedOf(param, false), call: call.site.start }, argLanding(callee, call.argIndex, call.key, param)))
             : call.storeTarget
@@ -96,8 +132,14 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
     // rewrite below, since its feeds can hold placeholders of their own.
     for (const pending of state.pendingCallees) {
         const { callee, external, unresolved, importReceiver, foreignReceiver, fallbackCallee } = resolveSite(pending.site);
+        const through = !callee && !foreignReceiver && !importReceiver ? valueCallAt(pending.site) : undefined;
         if (callee) {
             attachUse(callee, pending.use, pending.inReturnStatement, pending.fn);
+            results.lookups.resolved++;
+        } else if (through) {
+            // What the call gives back waits in a slot of its own.
+            through.result = slotFor(pending.site);
+            attachUse(through.result, pending.use, pending.inReturnStatement, pending.fn);
             results.lookups.resolved++;
         } else if (foreignReceiver) {
             results.deferredMethodUses.push({
@@ -107,6 +149,12 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             });
             results.lookups.resolved++;
         } else if (importReceiver) {
+            // The result of a call through an imported object (see above).
+            const through = valueCallAt(pending.site);
+            if (through) {
+                through.result = slotFor(pending.site);
+                attachUse(through.result, { ...pending.use }, pending.inReturnStatement, pending.fn);
+            }
             // Gap 25: attached in analyse.ts once the import finds the class.
             results.deferredMethodUses.push({
                 receiver: importReceiver, member: pending.site.name, use: pending.use,
@@ -120,6 +168,16 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
         }
     }
 
+    /** A slot node, at an offset no source can have. */
+    function slotFor(site: Parameters<typeof valueCalleeOf>[0]): Binding {
+        const slot: Binding = {
+            name: `${site.name}()`, kind: "slot", varType: "N/A", file: state.currentFile,
+            start: SLOT_BASE + (++state.slotCount), line: site.line ?? 0, role: "declaration", uses: [], call: site.start,
+        };
+        results.declarations.push(slot);
+        return slot;
+    }
+
     const expand = (fed: Feed): Feed[] => {
         const answer = fed.file === state.currentFile ? answers.get(fed.start) : undefined;
         if (!answer) return [fed];          // a real target, or gap 16's to resolve
@@ -128,8 +186,11 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
         return fed.inferred ? expanded.map((e) => ({ ...e, inferred: true })) : expanded;
     };
 
-    for (const { entry, fallback } of deferred) {
+    for (const { entry, fallback, slot, call } of deferred) {
         entry.fallback = fallback.map((target) => throughUnknownCall(feedOf(target, true))).flatMap(expand);
+        if (slot && call !== undefined) {
+            entry.fallback = [{ ...feedOf(slot, false), call }, ...entry.fallback.map((fed) => ({ ...fed, fallbackOf: call }))];
+        }
     }
     for (const write of state.pendingForeignWrites) {
         results.deferredMemberWrites.push({
