@@ -185,7 +185,8 @@ export function buildView(graph: Graph, index: GraphIndex, result: TraceResult, 
     /** The source of an edge, as read: `binding.source`, not `binding`. */
     const sourceName = (edge: GraphEdge, node: GraphNode) => {
         const from = edge.occurrences.find((o) => o.from !== undefined)?.from;
-        return from !== undefined ? `${node.name}.${from}` : node.name;
+        // `[]`: an element, written the way indexing is.
+        return from === "[]" ? `${node.name}[…]` : from !== undefined ? `${node.name}.${from}` : node.name;
     };
 
     const view: TraceView = {
@@ -335,6 +336,7 @@ export function buildView(graph: Graph, index: GraphIndex, result: TraceResult, 
         if (loop) detail = `one of ${loop}`;
         else if (o?.change) detail = `= ${o.change}`;
         else if (o?.shape === "contained" && o.into !== undefined) detail = backward ? `holds it in .${o.into}` : `stored in .${o.into}`;
+        else if (o?.shape === "part" && o.from === "[]") detail = backward ? "an element of it" : "= an element";
         else if (o?.shape === "part" && o.from !== undefined) detail = backward ? `its .${o.from}` : `= ….${o.from}`;
         if (!detail && o) {
             const rhs = rightSide(o.code, backward ? t.step.node.name : node.name) ?? rightSide(o.code, node.name);

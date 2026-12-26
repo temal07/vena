@@ -4,10 +4,10 @@
  */
 import { KNOWN_GLOBALS } from "../globals";
 import type { Binding, Results, ValueCall } from "../types";
-import { resolveSite, valueCalleeOf } from "./classes";
+import { elementStore, resolveSite, valueCalleeOf } from "./classes";
 import { argLanding, argTargets } from "./params";
 import { lookup } from "./scope";
-import { carryLanding, landed, throughUnknownCall, withShape } from "./shapes";
+import { carryLanding, ELEMENT, landed, throughUnknownCall, withShape } from "./shapes";
 import { type Feed, state } from "./state";
 import { trace } from "./trace-hook";
 import { attachUse, feedOf } from "./uses";
@@ -92,10 +92,11 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             continue;
         }
         const params = argTargets(callee, call.argIndex, call.key);
+        let stored: Feed[] = [];
         // `h.fn(x)`, `f(v)` with f a parameter: the argument waits in a slot
         // for the functions the value can be, and passes through meanwhile —
         // which is dropped once they are found.
-        const through = !params && !call.storeTarget && callee?.kind !== "function" && callee?.kind !== "class"
+        const through = !params && !call.storeTarget && !call.storeOn && !call.storesNothing && callee?.kind !== "function" && callee?.kind !== "class"
             ? valueCallAt(call.site)
             : undefined;
         if (through) {
@@ -111,7 +112,11 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
         answers.set(call.id, params
             ? params.map((param) => landed({ ...feedOf(param, false), call: call.site.start }, argLanding(callee, call.argIndex, call.key, param)))
             : call.storeTarget
-                ? [feedOf(call.storeTarget, false)]
+                ? [{ ...feedOf(call.storeTarget, false), shape: "contained" as const, into: ELEMENT }]
+                : call.storesNothing
+                ? []
+                : call.storeOn && (stored = elementStore(call.storeOn, call.site.chain, call.site.thisClass, call.site.name)).length > 0
+                ? stored
                 : call.fallback.map((target) => throughUnknownCall(feedOf(target, true))));
         trace("resolve", params
             ? `call ${name}(arg ${call.argIndex}${call.key ? `.${call.key}` : ""}) -> ${params.map((p) => p.name).join(", ") || "no parameter reads it"}`

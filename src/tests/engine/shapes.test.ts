@@ -53,8 +53,10 @@ test("shape: an object-literal argument's property is the value itself for a des
 });
 
 test("shape: a field read through `this` and a typed receiver", () => {
-    const edges = feedsWithShapes(`class C { v = 1; go() { const a = this.v; const b = this.v.length; return a } }`);
+    const edges = feedsWithShapes(`class C { v = 1; go() { const a = this.v; const b = this.v.n; const c = this.v.length; return a } }`);
     expect(edges).toEqual(expect.arrayContaining(["v -> a", "v -[part]-> b"]));
+    // `.length` is a fact about the value, not part of it.
+    expect(edges.some((e) => e.endsWith("-> c"))).toBe(false);
 });
 
 // Shapes reach the graph: each occurrence says what arrived there, and an edge
@@ -133,12 +135,13 @@ test("properties: destructured parameters and object-literal arguments record th
         .toContain("auth -[contained .authorizationURL]-> endpoints");
 });
 
-// Only the outermost object's property is kept: deeper nesting, arrays and
-// spreads lose it rather than guess.
-test("properties: nesting keeps the outermost property, arrays and spreads keep none", () => {
+// Only the outermost object's property is kept; an array literal's elements
+// are under their positions, and a spread loses it rather than guess.
+test("properties: nesting keeps the outermost property, an array literal's elements are under their positions", () => {
     expect(feedsWithKeys(`const x = 1; const o = { outer: { inner: x } };`)).toContain("x -[contained .outer]-> o");
     expect(feedsWithKeys(`const x = 1; const o = { list: [x] };`)).toContain("x -[contained .list]-> o");
-    expect(feedsWithKeys(`const x = 1; const a = [x];`)).toContain("x -[contained]-> a");
+    expect(feedsWithKeys(`const x = 1; const a = [x];`)).toContain("x -[contained .0]-> a");
+    expect(feedsWithKeys(`const x = 1; const a = [...ys, x];`)).toContain("x -[contained .[]]-> a");
 });
 
 // A value Vena only assumes passes through a call it can't see — `new URL(u)`,
@@ -167,7 +170,7 @@ test("each item of the receiver lands in the callback's parameter, like for-of",
 test("reduce puts the item second; sort puts it in both", () => {
     expect(feedsWithKeys(`function f(xs) { const total = xs.reduce((sum, item) => sum + item.n, 0); }`)).toEqual([
         "xs -[computed]-> total",
-        "xs -[part]-> item",
+        "xs -[part .[]]-> item",
     ]);
     expect(feedsWithKeys(`function f(m) { m.items.sort((a, b) => a.n - b.n); }`)).toEqual([
         "m -[part .items]-> a",
@@ -197,10 +200,9 @@ test("a part keeps every property taken in a row", () => {
     ]);
 });
 
-test("the path stops at a method call and at a computed key", () => {
-    // `x.a.b()` computes from x.a: not a part. `x.c[k].d` stops at `[k]`, so
-    // only `c` is known, and one property needs no path beyond `from`.
-    expect(feedsWithPaths(`function f(x, k) { const a = x.a.b(); const b = x.c[k].d; }`)).toEqual(["x -[part c]-> b"]);
+test("the path stops at a method call, and goes through a computed key as an element", () => {
+    // `x.a.b()` computes from x.a: not a part. `x.c[k].d` is `.d` of any element of `.c`.
+    expect(feedsWithPaths(`function f(x, k) { const a = x.a.b(); const b = x.c[k].d; }`)).toEqual(["x -[part c.[].d]-> b"]);
 });
 
 test("both branches of a ternary keep their own path", () => {

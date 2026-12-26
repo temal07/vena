@@ -75,6 +75,8 @@ export function argLanding(fn: Binding | undefined, index: number, key: string |
     const slots = fn?.slots;
     const slot = slots?.[index] ?? (slots?.[slots.length - 1]?.rest ? slots[slots.length - 1] : undefined);
     if (!slot) return {};
+    // `f(...xs)` with `function f(...items)`: each argument is one element of items.
+    if (slot.rest && key === undefined) return { shape: "contained", into: "[]" };
     if (key !== undefined) return slot.keys ? {} : { shape: "contained", into: key };
     if (!slot.keys) return {};
     const taken = Object.entries(slot.keys).find(([, names]) => names.includes(param))?.[0];

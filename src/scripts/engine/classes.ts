@@ -541,3 +541,26 @@ export function valueCalleeOf(site: CallSite): { holder: Binding; path: string[]
     }
     return { holder, ...known(keys) };
 }
+
+/**
+ * `xs.push(v)`, `o.cache.set(k, v)`, `S.add(v)`: v joins the receiver's
+ * elements, stored under `[]` in whatever holds them: a field of a class we
+ * know, or a local, parameter or imported object. None for anything else.
+ */
+export function elementStore(receiver: TSESTree.Node, chain: Scope[], thisCls: number | null, method: string): Feed[] {
+    // `push` is an array's; `add` and `set` are a Set's or Map's only when we
+    // know that is what the receiver holds — `router.add(…)` is a guess.
+    const collection = (b: Binding | undefined) => b?.typeName !== undefined && COLLECTIONS.has(b.typeName);
+    const field = fieldOfExpr(receiver, chain, thisCls);
+    if (field) return [{ ...feedOf(field, method !== "push" && method !== "unshift" && !collection(field)), shape: "contained", into: ELEMENT_KEY }];
+    if (receiver.type !== "Identifier" && receiver.type !== "MemberExpression" && receiver.type !== "TSNonNullExpression") return [];
+    const left = { type: "MemberExpression", object: receiver, property: { type: "Identifier", name: ELEMENT_KEY }, computed: false, optional: false } as unknown as TSESTree.MemberExpression;
+    const plain = objectWritten(left, chain, thisCls);
+    if (!plain) return [];
+    const holder = receiver.type === "Identifier" ? lookup(receiver.name, chain) : undefined;
+    if (method !== "push" && method !== "unshift" && !collection(holder)) plain.inferred = true;
+    return [plain];
+}
+
+const ELEMENT_KEY = "[]";
+const COLLECTIONS = new Set(["Map", "Set", "WeakMap", "WeakSet", "Array"]);

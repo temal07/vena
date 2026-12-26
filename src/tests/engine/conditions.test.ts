@@ -51,6 +51,6 @@ test("a return records its own line and conditions on the function", () => {
 test("a for...of variable is one element of what it loops over", () => {
     expect(feedsWithKeys(`const xs = [1]; const o = { list: [2] }; for (const x of xs) {} for (const y of o.list) {}`)).toEqual([
         "o -[part .list]-> y",
-        "xs -[part]-> x",
+        "xs -[part .[]]-> x",
     ]);
 });
