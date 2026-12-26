@@ -242,6 +242,84 @@ test("traverse: a property written on an object whose type is imported is stored
     await done();
 });
 
+// Nested objects: a value two properties deep comes out only through those
+// two. The trace used to hold one property, so after `.outer` was read it
+// followed every field of what was inside.
+const NESTED = [
+    "function inner(x: number, y: number) { return { a: x, b: y } }",   // 1
+    "function outer(x: number, y: number) {",                            // 2
+    "    const box: { r?: { a: number; b: number } } = {}",              // 3
+    "    box.r = inner(x, y)",                                           // 4
+    "    return box.r",                                                  // 5
+    "}",                                                                 // 6
+    "const { a: gotA, b: gotB } = outer(1, 2)",                          // 7
+    "const deep = { top: { mid: inner(3, 4) } }",                        // 8
+    "const viaPath = deep.top.mid.a",                                    // 9
+    "const otherPath = deep.top.mid.b",                                  // 10
+].join("\n");
+
+test("traverse: a value several properties deep comes out only through those properties", async () => {
+    const fromX = await reach(NESTED, "m.ts:2:x", "forward");
+    expect(fromX).toContain("gotA@7");
+    expect(fromX).not.toContain("gotB@7");
+    expect(await reach(NESTED, "m.ts:7:gotB", "backward")).toContain("y@2");
+    expect(await reach(NESTED, "m.ts:7:gotB", "backward")).not.toContain("x@2");
+});
+
+test("traverse: a read of several properties at once peels them all", async () => {
+    expect(await reach(NESTED, "m.ts:1:x", "forward")).toEqual(expect.arrayContaining(["viaPath@9"]));
+    expect(await reach(NESTED, "m.ts:1:x", "forward")).not.toContain("otherPath@10");
+    expect(await reach(NESTED, "m.ts:10:otherPath", "backward")).not.toContain("x@1");
+});
+
+// `{ ...(c && { k: v }) }` is `{ k: v }` when c holds: v stays under `.k`,
+// and c only decides whether it is there.
+const SPREADS = [
+    "function f(v: number, w: number, c: boolean) { return { a: w, ...(c && { k: v }) } }", // 1
+    "const { k: gotK, a: gotA } = f(1, 2, true)",                                          // 2
+].join("\n");
+
+test("traverse: an object spread into another keeps its keys, past a guard", async () => {
+    const fromV = await reach(SPREADS, "m.ts:1:v", "forward");
+    expect(fromV).toContain("gotK@2");
+    expect(fromV).not.toContain("gotA@2");
+    expect(await reach(SPREADS, "m.ts:2:gotA", "backward")).not.toContain("v@1");
+});
+
+// A computed hop records the property it read: following `.b` of o, the
+// trace passes by `o.a * 2`.
+test("traverse: something computed from another property of the object is not followed", async () => {
+    const source = [
+        "const o: { a?: number; b?: number } = {}",  // 1
+        "const secret = 1",                           // 2
+        "o.b = secret",                               // 3
+        "const fromA = (o.a ?? 0) * 2",               // 4
+        "const fromB = (o.b ?? 0) * 2",               // 5
+    ].join("\n");
+    const from = await reach(source, "m.ts:2:secret", "forward");
+    expect(from).toContain("fromB@5");
+    expect(from).not.toContain("fromA@4");
+});
+
+// One value handed back two ways by two returns: as itself under `.ref`, and
+// computed from it under `.size`. Each way keeps its own property, and a check
+// on it (`h.kind === "x" ? …`) is neither.
+const WAYS = [
+    "function f(h: { kind: string; n: number }, flag: boolean) {",          // 1
+    "    if (flag) return h.kind === 'x' ? { other: 1 } : { ref: h }",      // 2
+    "    return { size: h.n + 1, label: 'l' }",                             // 3
+    "}",                                                                     // 4
+    "const secret = { kind: 'x', n: 2 }",                                    // 5
+    "const { ref, size, label, other } = f(secret, true)",                  // 6
+].join("\n");
+
+test("traverse: each return hands a value back its own way, under its own property", async () => {
+    const from = await reach(WAYS, "m.ts:5:secret", "forward");
+    expect(from).toEqual(expect.arrayContaining(["ref@6", "size@6"]));
+    for (const wrong of ["label@6", "other@6"]) expect(from).not.toContain(wrong);
+    expect(await reach(WAYS, "m.ts:6:other", "backward")).not.toContain("secret@5");
+});
+
 // A value under `.timeout` of opts, then something computed from opts: what
 // comes out is new, so `.timeout` no longer names where the value is. The key
 // used to stay, and cut the trace at the next property read (`sig.length`).

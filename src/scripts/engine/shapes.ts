@@ -3,11 +3,12 @@
  * the value stored inside something (contained), a call's result, or something
  * computed from it, and the expression that changes it.
  */
-import type { Binding, FlowShape, Use } from "../types";
+import type { Binding, FlowShape, ReturnWay, Use } from "../types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { fieldNameOf } from "./classes";
 import { type Feed, state } from "./state";
 import { feedOf } from "./uses";
+import { pathOfKeys } from "./paths";
 
 
 const SHAPE_ORDER: FlowShape[] = ["same", "part", "contained", "result", "computed"];
@@ -18,7 +19,7 @@ export function strongerShape(a: FlowShape | undefined, b: FlowShape | undefined
 }
 
 /** How a read reaches the place it lands. See `flowHere`. */
-type Landing = { shape: FlowShape; into?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string; under?: string; wholeResult?: boolean; atDeclarator?: boolean; atReturn?: boolean };
+type Landing = { shape: FlowShape; into?: string; intoPath?: string; underPath?: string; from?: string; fromPath?: string; change?: [number, number]; atItems?: boolean; unwrapped?: FlowShape; unwrappedFrom?: string; unwrappedFromPath?: string; inner?: string; under?: string; wholeResult?: boolean; atDeclarator?: boolean; atReturn?: boolean; guard?: boolean; stopAt?: number };
 
 /**
  * The properties read in a row from the value at the top of `ancestors`,
@@ -68,7 +69,12 @@ function keyName(prop: TSESTree.Property): string | undefined {
 /** Wrappers that hand their operand on unchanged. */
 const PASS_ALONG = new Set(["AwaitExpression", "TSNonNullExpression", "TSAsExpression", "TSSatisfiesExpression", "TSTypeAssertion", "ChainExpression"]);
 
-function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
+/**
+ * `top`: walk from that ancestor instead of the node being visited — the
+ * expression a value already landed in, to see where that goes in turn.
+ */
+function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = state.ancestors.length - 1): Landing {
+    const fromLeaf = top === state.ancestors.length - 1;
     let shape = start;
     let candidate: string | undefined;   // key of the property just crossed
     let into: string | undefined;        // key under the outermost object crossed
@@ -78,31 +84,56 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
     let unwrapped: FlowShape | undefined;
     let wraps = 0;
     let inner: string | undefined;       // key under the object inside the outermost
+    // Every object literal's key crossed since the last reset, outermost
+    // first; undefined for a computed one.
+    let keys: (string | undefined)[] = [];
     // Standing on one call's whole result: its callee crossed, and nothing
     // since but `await`, `!` and casts. `f(x).b` then reads `.b` of it.
     let calls = 0;
     let pure = false;
     let resultFrom: string | undefined;
-    const leaf = state.ancestors[state.ancestors.length - 1];
-    const leafParent = state.ancestors[state.ancestors.length - 2];
-    const leafGrand = state.ancestors[state.ancestors.length - 3];
-    const from = leafParent?.type === "MemberExpression" && leafParent.object === leaf && !leafParent.computed &&
+    // Standing on an object literal: nothing crossed since but what passes a
+    // value on unchanged (`x && { k: v }`). Spread into another object
+    // literal, its keys are that object's own.
+    let onObject = false;
+    let merging = false;
+    const leaf = state.ancestors[top];
+    const leafParent = state.ancestors[top - 1];
+    const leafGrand = state.ancestors[top - 2];
+    const from = fromLeaf && leafParent?.type === "MemberExpression" && leafParent.object === leaf && !leafParent.computed &&
         !(leafGrand?.type === "CallExpression" && leafGrand.callee === leafParent)
         ? fieldNameOf(leafParent.property)
         : undefined;
     const fromPath = from !== undefined ? fieldPath() : undefined;
 
+    // The ancestor being crossed; where the value landed is just above it.
+    let at = top;
     const landing = (child: TSESTree.Node, final: FlowShape): Landing => {
-        const out: Landing = { shape: final };
+        const out: Landing = { shape: final, stopAt: at - 1 };
         // The outermost object's property, whatever the shape: `{ a: f(x) }`
         // still holds f's result under `.a`.
-        if (into !== undefined) out.under = into;
-        if (final === "part" && from !== undefined) {
+        if (into !== undefined) {
+            out.under = into;
+            const path = pathOfKeys(keys);
+            if (path !== undefined) out.underPath = path;
+        }
+        // Computed too: `n = opts.timeout * 2` depends on `.timeout` alone,
+        // so following `.retries` of opts, the trace can pass it by.
+        if ((final === "part" || final === "computed") && from !== undefined) {
             out.from = from;
             if (fromPath !== undefined) out.fromPath = fromPath;
         }
+        // `{ k: f(x) }`, `{ k: a + b }`: a result or something computed,
+        // stored under `.k` all the same.
+        if (final !== "contained" && into !== undefined && (final === "result" || final === "computed")) {
+            out.into = into;
+            const path = pathOfKeys(keys);
+            if (path !== undefined) out.intoPath = path;
+        }
         if (final === "contained" && into !== undefined) {
             out.into = into;
+            const path = pathOfKeys(keys);
+            if (path !== undefined) out.intoPath = path;
             if (unwrapped !== undefined) {
                 out.unwrapped = unwrapped;
                 // `{ k: o.id }`: taken back out, it is still `.id` of o.
@@ -120,10 +151,13 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
         return out;
     };
 
-    for (let i = state.ancestors.length - 1; i > 0; i--) {
+    for (let i = top; i > 0; i--) {
+        at = i;
         const child = state.ancestors[i]!;
         const parent = state.ancestors[i - 1]!;
         const wasPure: boolean = pure;
+        const wasOnObject: boolean = onObject;
+        onObject = false;
         // Anything that isn't a landing or one of the cases below ends it.
         if (!(parent.type === "CallExpression" && parent.callee === child)) pure = false;
         switch (parent.type) {
@@ -133,6 +167,7 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                 if (parent.callee === child) {
                     shape = strongerShape(shape, "result");
                     into = undefined;
+                    keys = [];
                     unwrapped = undefined;
                     calls++;
                     pure = calls === 1;
@@ -182,13 +217,22 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
             case "TSTypeAssertion":
             case "ChainExpression":
                 pure = wasPure;
+                onObject = wasOnObject;
                 break;
             // `f(x) ?? {}`: still f's result, when there is one.
             case "LogicalExpression":
+                // `a && b`: a goes on only when it is falsy, so it is a check
+                // on b, as a condition's test is.
+                if (parent.operator === "&&" && parent.left === child) {
+                    return { ...landing(parent, strongerShape(shape, "computed")), guard: true };
+                }
                 pure = wasPure;
+                onObject = wasOnObject;
                 break;
             case "ConditionalExpression":
-                if (parent.test === child) return landing(parent, strongerShape(shape, "computed"));
+                // The test decides which value goes on; it isn't one of them.
+                if (parent.test === child) return { ...landing(parent, strongerShape(shape, "computed")), guard: true };
+                onObject = wasOnObject;
                 break;
             case "SequenceExpression":
                 if (parent.expressions[parent.expressions.length - 1] !== child) {
@@ -204,6 +248,7 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                 if (wasPure && !called && !parent.computed) resultFrom = fieldNameOf(parent.property);
                 shape = strongerShape(shape, called ? "computed" : "part");
                 into = undefined;
+                keys = [];
                 unwrapped = undefined;
                 break;
             }
@@ -215,24 +260,48 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node): Landing {
                 const isArgPiece = object?.type === "ObjectExpression" && !parent.computed && parent.value === child &&
                     (call?.type === "CallExpression" || call?.type === "NewExpression") &&
                     (call.arguments as TSESTree.Node[]).includes(object);
-                if (isArgPiece) return landing(child, shape);
+                if (isArgPiece) {
+                    at = i - 2;
+                    return landing(child, shape);
+                }
                 candidate = parent.value === child ? keyName(parent) : undefined;
                 beforeKey = shape;
                 shape = strongerShape(shape, "contained");
                 break;
             }
             case "ObjectExpression":
+                // `{ ...{ k: v } }`: the same object, as far as keys go.
+                if (merging) {
+                    merging = false;
+                    onObject = true;
+                    break;
+                }
+                onObject = true;
                 // The outermost object's property is the one that counts.
                 inner = into;
                 into = candidate;
+                keys.unshift(candidate);
                 wraps++;
                 unwrapped = wraps === 1 && candidate !== undefined ? beforeKey : undefined;
                 candidate = undefined;
                 shape = strongerShape(shape, "contained");
                 break;
-            case "ArrayExpression":
             case "SpreadElement":
+                if (wasOnObject && state.ancestors[i - 2]?.type === "ObjectExpression") {
+                    merging = true;
+                    break;
+                }
                 into = undefined;
+                keys = [];
+                candidate = undefined;
+                wraps++;
+                unwrapped = undefined;
+                inner = undefined;
+                shape = strongerShape(shape, "contained");
+                break;
+            case "ArrayExpression":
+                into = undefined;
+                keys = [];
                 candidate = undefined;
                 wraps++;
                 unwrapped = undefined;
@@ -296,9 +365,16 @@ export function withShape<T extends { shape?: FlowShape }>(fed: T, outer: FlowSh
 
 /** `e` with the property and change its placeholder `fed` recorded, unless
  *  `e` has its own. */
-export function carryLanding<T extends { into?: string; from?: string; fromPath?: string; change?: [number, number] }>(e: T, fed: T): T {
+export function carryLanding<T extends { into?: string; intoPath?: string; from?: string; fromPath?: string; change?: [number, number] }>(e: T, fed: T): T {
     const out = { ...e };
-    if (out.into === undefined && fed.into !== undefined) out.into = fed.into;
+    if (out.into === undefined && fed.into !== undefined) {
+        out.into = fed.into;
+        if (fed.intoPath !== undefined) out.intoPath = fed.intoPath;
+    } else if (out.into !== undefined && fed.into !== undefined) {
+        // `o.r = { callee: v }`: o holds v at r.callee.
+        const outer = out.intoPath ?? out.into;
+        if (!outer.endsWith("*")) out.intoPath = `${outer}.${fed.intoPath ?? fed.into}`;
+    }
     if (out.from === undefined && fed.from !== undefined) {
         out.from = fed.from;
         if (fed.fromPath !== undefined) out.fromPath = fed.fromPath;
@@ -325,6 +401,16 @@ export function landed<T extends Feed>(fed: T, how: { shape?: FlowShape; into?: 
     return out;
 }
 
+/** `fed`, under what was inside the landing's first property: `{ k: { x: { y: v } } }`
+ *  taken at `.k` holds v at `x.y`. */
+function withInner(fed: Feed, land: Landing): Feed {
+    const rest = land.intoPath !== undefined ? land.intoPath.split(".").slice(1) : land.inner !== undefined ? [land.inner] : [];
+    if (rest.length === 0 || rest[0] === "*") return fed;
+    fed.into = rest[0]!;
+    if (rest.length > 1) fed.intoPath = rest.join(".");
+    return fed;
+}
+
 /**
  * A feed for `target` from the read being walked, with its shape — or none,
  * when the read never reaches it: `const { j } = { k: x }` takes `.j`, and x
@@ -344,6 +430,13 @@ export function stampedFeed(target: Binding, start?: FlowShape): Feed | undefine
         if (land.change) fed.change = land.change;
         return fed;
     }
+    // `const { k } = { k: f(x) }`: k is f's result; `const { j } = …`: nothing.
+    if (takes !== undefined && land.shape !== "contained" && land.into !== undefined) {
+        if (takes !== land.into) return undefined;
+        fed.shape = land.shape;
+        if (land.change) fed.change = land.change;
+        return withInner(fed, land);
+    }
     if (takes !== undefined && land.shape === "contained" && land.into !== undefined) {
         if (takes !== land.into) return undefined;
         if (land.unwrapped !== undefined) {
@@ -355,8 +448,7 @@ export function stampedFeed(target: Binding, start?: FlowShape): Feed | undefine
         }
         // `const { k } = { k: { x: v } }`: k holds what was inside `.k`.
         fed.shape = "contained";
-        if (land.inner !== undefined) fed.into = land.inner;
-        return fed;
+        return withInner(fed, land);
     }
     // `const { a } = o`: each name takes one property of the initialiser.
     // Also past `||`, `??`, `await` and casts: `const { a } = o || {}`.
@@ -370,6 +462,7 @@ export function stampedFeed(target: Binding, start?: FlowShape): Feed | undefine
     }
     if (land.shape !== "same") fed.shape = land.shape;
     if (land.into !== undefined) fed.into = land.into;
+    if (land.intoPath !== undefined) fed.intoPath = land.intoPath;
     if (land.from !== undefined) fed.from = land.from;
     if (land.fromPath !== undefined) fed.fromPath = land.fromPath;
     if (land.change) fed.change = land.change;
@@ -389,10 +482,29 @@ export function stampedFeeds(targets: Binding[], start?: FlowShape): Feed[] | un
  */
 export function markReturn(use: Use, start?: FlowShape): void {
     if (!state.inReturnStatement) return;
-    const land = flowHere(start);
-    // Only what lands at the return itself: in `return f(o.a)` the result is
-    // f's, not `.a` of o.
-    if (!land.atReturn) return;
-    if (land.under !== undefined) use.returnInto = land.under;
-    if (land.shape === "part" && land.from !== undefined) use.returnFrom = land.from;
+    let land = flowHere(start);
+    const first = land;
+    // `return f(x)`, `return { k: x.a + 1 }`: x lands in something new; follow
+    // that on to the return, to know which property of the result it is in.
+    let computed = false;
+    while (!land.atReturn && !land.guard && land.stopAt !== undefined && land.stopAt > 0 && isExpression(state.ancestors[land.stopAt]!)) {
+        computed = true;
+        land = flowHere("computed", undefined, land.stopAt);
+    }
+    // `return x && …`, `return x ? a : b`: x only decides what is returned.
+    if (land.guard || first.guard) {
+        use.returnGuard = true;
+        return;
+    }
+    const way: ReturnWay = {};
+    if (land.atReturn && land.under !== undefined) way.into = land.underPath ?? land.under;
+    if (computed || !land.atReturn) way.computed = true;
+    if ((first.shape === "part" || computed) && first.from !== undefined) way.from = first.fromPath ?? first.from;
+    use.returnWay = way;
+}
+
+function isExpression(node: TSESTree.Node): boolean {
+    return node.type.endsWith("Expression") || node.type === "SpreadElement" || node.type === "Property" ||
+        node.type === "TemplateLiteral" || node.type === "TaggedTemplateExpression" || node.type === "JSXElement" ||
+        node.type === "JSXExpressionContainer" || node.type === "JSXAttribute" || node.type === "JSXOpeningElement";
 }

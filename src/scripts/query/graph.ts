@@ -8,7 +8,7 @@ import type { Binding, FlowShape } from "../types";
 export type GraphNode = Binding & { id: string };
 export type Occurrence = {
     file: string; line: number; code: string; argOf?: number; resultOf?: number;
-    shape?: FlowShape; into?: string; from?: string; fromPath?: string; change?: string;
+    shape?: FlowShape; into?: string; intoPath?: string; from?: string; fromPath?: string; change?: string;
     /** Conditions the flow happens under, innermost first; see types.ts. */
     when?: string[];
 };

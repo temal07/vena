@@ -599,6 +599,7 @@ export async function analyse(projectDir: string): Promise<{
         if (use.call !== undefined) occurrence.resultOf = use.call;
         if (fed.shape && fed.shape !== "same") occurrence.shape = fed.shape;
         if (fed.into !== undefined) occurrence.into = fed.into;
+        if (fed.intoPath !== undefined) occurrence.intoPath = fed.intoPath;
         if (fed.from !== undefined) occurrence.from = fed.from;
         if (fed.fromPath !== undefined) occurrence.fromPath = fed.fromPath;
         if (fed.change) occurrence.change = changeText(use.file, fed.change);

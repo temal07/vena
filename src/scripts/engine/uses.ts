@@ -22,11 +22,11 @@ export function feedOf(target: { name: string; file: string; line: number; start
  * so a forward reference inside a `return` still stamps `returns`.
  */
 export function attachUse(found: Binding, use: Use, wasInReturnStatement: boolean, fn: Binding | null): void {
-    const returnInto = use.returnInto;
-    const returnFrom = use.returnFrom;
-    delete use.returnInto;
-    delete use.returnFrom;
-    if (wasInReturnStatement && fn) {
+    const way = use.returnWay;
+    const guard = use.returnGuard;
+    delete use.returnWay;
+    delete use.returnGuard;
+    if (wasInReturnStatement && fn && !guard) {
         if (!Array.isArray(fn.returns)) {
             fn.returns = [];
         }
@@ -36,14 +36,12 @@ export function attachUse(found: Binding, use: Use, wasInReturnStatement: boolea
         if (!entry) {
             // push the IDENTITY of the thing being returned:
             entry = { name: found.name, file: found.file, start: found.start };
-            if (returnInto !== undefined) entry.into = returnInto;
-            if (returnFrom !== undefined) entry.from = returnFrom;
             fn.returns.push(entry);
-        } else {
-            // Handed back under another property, or whole: no one property.
-            if (entry.into !== returnInto) delete entry.into;
-            if (entry.from !== returnFrom) delete entry.from;
         }
+        // Each distinct way it is handed back, once.
+        const w = way ?? {};
+        entry.ways ??= [];
+        if (!entry.ways.some((e) => e.into === w.into && e.from === w.from && e.computed === w.computed)) entry.ways.push(w);
         // Which `return` it was, and when that return runs.
         entry.at ??= [];
         if (!entry.at.some((a) => a.line === use.line)) {
