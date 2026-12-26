@@ -225,7 +225,7 @@ export async function analyse(projectDir: string): Promise<{
   const deferredFeedResolutions = new Map<string, Binding[]>();
   /** The function whose parameters those are, and the call's argument
    *  position and property — how the argument arrives (argLanding). */
-  const deferredLandings = new Map<string, { fn: Binding; argIndex: number; key?: string }>();
+  const deferredLandings = new Map<string, { fn: Binding; argIndex: number; key?: string; fnOf?: Map<Binding, Binding>; several?: boolean }>();
   /** Gap 20: placeholder node id → where an assignment's value goes besides
    *  the field it writes — the enclosing targets, proven or not as they were. */
   const aroundFeeds = new Map<string, Feed[]>();
@@ -342,6 +342,71 @@ export async function analyse(projectDir: string): Promise<{
     }
     return cls;
   };
+  /**
+   * Who implements or extends what, across files: a class's `extends` and
+   * `implements`, an interface's `extends`, each name resolved where it is
+   * written (declared there, or imported).
+   */
+  const declByName = (file: string, name: string): Binding | undefined => {
+    const found = treeResults[file]?.topLevel.get(name);
+    return found?.kind === "import" ? linkedImports.get(found) : found;
+  };
+  const children = new Map<Binding, Binding[]>();
+  for (const fileResults of Object.values(treeResults)) {
+    for (const decl of fileResults.topLevel.values()) {
+      if (decl.kind !== "class" && decl.kind !== "type") continue;
+      const parents = [...(decl.superName ? [decl.superName] : []), ...(decl.typeParents ?? [])];
+      for (const name of parents) {
+        const parent = declByName(decl.file, name);
+        if (parent && parent !== decl) (children.get(parent) ?? children.set(parent, []).get(parent)!).push(decl);
+      }
+    }
+  }
+  /** Every class that implements or extends `type`, however indirectly. */
+  const implementersOf = (type: Binding): Binding[] => {
+    const out: Binding[] = [];
+    const seen = new Set<Binding>([type]);
+    const queue = [...(children.get(type) ?? [])];
+    while (queue.length > 0) {
+      const next = queue.shift()!;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      if (next.kind === "class") out.push(next);
+      queue.push(...(children.get(next) ?? []));
+    }
+    return out;
+  };
+  /**
+   * The methods `name` a call on a value of these classes can reach: each
+   * class's own (or inherited) method — or, for a class without one (an
+   * abstract method), its subclasses'.
+   */
+  const methodsOf = (classes: Binding[], name: string): Binding[] => {
+    const out = new Set<Binding>();
+    for (const cls of classes) {
+      const own = methodOfClass(cls, name);
+      if (own) { out.add(own); continue; }
+      for (const sub of implementersOf(cls)) {
+        const m = methodOfClass(sub, name);
+        if (m) out.add(m);
+      }
+    }
+    return [...out];
+  };
+  /** The methods a deferred `o.m()` reaches. A receiver typed by an interface
+   *  reaches every implementing class's; by a class, that class's. */
+  const calledMethods = (imp: Binding, member: string, receiver?: ForeignReceiver, fallback?: Binding): Binding[] => {
+    const real = imp.kind === "import" ? linkedImports.get(imp) : imp;
+    let classes: Binding[];
+    if (receiver?.kind === "typeImport" && receiver.path.length === 0 && real?.kind === "type") {
+      classes = implementersOf(real);
+    } else {
+      const cls = calledClass(imp, receiver);
+      classes = cls ? [cls] : [];
+    }
+    const methods = methodsOf(classes, member);
+    return methods.length > 0 ? methods : fallback ? [fallback] : [];
+  };
   /** The class whose method a deferred call reaches: through a foreign
    *  receiver, or an import named directly — a class (`C.m()`, static) or an
    *  instance (`env.m()`). */
@@ -355,18 +420,31 @@ export async function analyse(projectDir: string): Promise<{
   for (const fileResults of Object.values(treeResults)) {
     for (const d of fileResults.deferredCallFeeds) {
       if (d.member === undefined) continue;
-      const cls = calledClass(d.callee, d.receiver);
-      const method = cls && methodOfClass(cls, d.member);
-      const realParams = argTargets(method, d.argIndex, d.key);
-      if (realParams) deferredFeedResolutions.set(nodeId(d.callee.file, d.id), realParams);
-      if (realParams && method) deferredLandings.set(nodeId(d.callee.file, d.id), { fn: method, argIndex: d.argIndex, key: d.key });
+      const methods = calledMethods(d.callee, d.member, d.receiver, d.fallbackCallee);
+      // Several candidates: each is a possible callee, only one runs — inferred.
+      const fnOf = new Map<Binding, Binding>();
+      const realParams: Binding[] = [];
+      for (const method of methods) {
+        for (const param of argTargets(method, d.argIndex, d.key) ?? []) {
+          fnOf.set(param, method);
+          realParams.push(param);
+        }
+      }
+      if (methods.length === 0 || (realParams.length === 0 && methods.every((m) => argTargets(m, d.argIndex, d.key) === undefined))) continue;
+      const key = nodeId(d.callee.file, d.id);
+      deferredFeedResolutions.set(key, realParams);
+      deferredLandings.set(key, { fn: methods[0]!, argIndex: d.argIndex, key: d.key, fnOf, several: methods.length > 1 });
     }
     // The method name is a use of the method and carries the call's result on.
     // With no such method it is dropped, as the engine drops one it can't resolve.
+    // With several, each carries it, inferred.
     for (const d of fileResults.deferredMethodUses) {
-      const cls = calledClass(d.receiver, d.receiverRef);
-      const method = cls && methodOfClass(cls, d.member);
-      if (method) attachUse(method, d.use, d.inReturnStatement, d.fn);
+      const methods = calledMethods(d.receiver, d.member, d.receiverRef, d.fallbackCallee);
+      for (const method of methods) {
+        const use = methods.length === 1 ? d.use
+          : { ...d.use, ...(d.use.feeds && { feeds: d.use.feeds.map((f) => ({ ...f, inferred: true })) }) };
+        attachUse(method, use, d.inReturnStatement, d.fn);
+      }
     }
     // `o.x` read: the field, or the method when it isn't called.
     for (const d of fileResults.deferredMemberReads) {
@@ -411,8 +489,9 @@ export async function analyse(projectDir: string): Promise<{
       const how = deferredLandings.get(key);
       return [
         ...realParams.map((p) => {
-          const onto = { ...fed, name: p.name, file: p.file, line: p.line, start: p.start };
-          return how ? carryLanding(landed(onto, argLanding(how.fn, how.argIndex, how.key, p)), fed) : onto;
+          const onto: Feed = { ...fed, name: p.name, file: p.file, line: p.line, start: p.start };
+          if (how?.several) onto.inferred = true;
+          return how ? carryLanding(landed(onto, argLanding(how.fnOf?.get(p) ?? how.fn, how.argIndex, how.key, p)), fed) : onto;
         }),
         ...around.map((e) => carryLanding(withShape(e, fed.shape), fed)),
       ];

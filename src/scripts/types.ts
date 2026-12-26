@@ -136,6 +136,10 @@ export interface Binding {
     /** For `kind: "class"` only: the name its `extends` gives, when that is a
      *  plain name — followed across files for inherited members (gap 20). */
     superName?: string;
+    /** A class: the types it names in `implements`. An interface: the ones it
+     *  `extends`. A call on a value of such a type can reach this class's
+     *  method (see analyse's implementers). */
+    typeParents?: string[];
     /** For methods only: the class the method belongs to, as the start offset
      *  of the class's name (or of the class itself when it has none), in the
      *  same file. A method's name lives in the scope around its class, so this
@@ -450,6 +454,9 @@ export interface Results {
         member?: string;
         /** Gap 20: `o.m(x)` with `o`'s class reached through this foreign receiver. */
         receiver?: ForeignReceiver;
+        /** `o.m(x)` with `o` typed by an interface of this file: the one method
+         *  of that name in scope, used when no class implements the type. */
+        fallbackCallee?: Binding;
         /** Gap 26: the property of an object-literal argument this is. */
         key?: string;
     }[];
@@ -464,6 +471,8 @@ export interface Results {
         /** Gap 20: set when the receiver's class is reached through a foreign
          *  receiver rather than being the imported class itself. */
         receiverRef?: ForeignReceiver;
+        /** See `deferredCallFeeds.fallbackCallee`. */
+        fallbackCallee?: Binding;
     }[];
     /** Gap 20: `o.x` read with `o`'s class in another file. */
     deferredMemberReads: { receiver: ForeignReceiver; member: string; use: Use; inReturnStatement: boolean; fn: Binding | null }[];

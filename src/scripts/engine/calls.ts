@@ -37,13 +37,14 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
     const answers = new Map<number, Feed[]>(fieldAnswers);
     const deferred: { entry: Results["deferredCallFeeds"][number]; fallback: Binding[] }[] = [];
     for (const call of state.pendingCalls) {
-        const { callee, importReceiver, foreignReceiver } = resolveSite(call.site);
+        const { callee, importReceiver, foreignReceiver, fallbackCallee } = resolveSite(call.site);
         const name = call.site.name;
         if (foreignReceiver) {
             const entry = {
                 callee: foreignReceiver.imp, member: name, receiver: foreignReceiver,
                 argIndex: call.argIndex, id: call.id, fallback: [],
                 ...(call.key !== undefined && { key: call.key }),
+                ...(fallbackCallee && { fallbackCallee }),
             };
             results.deferredCallFeeds.push(entry);
             deferred.push({ entry, fallback: call.fallback });
@@ -94,7 +95,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
     // resolved to — and of nothing at all when it didn't. Attached before the
     // rewrite below, since its feeds can hold placeholders of their own.
     for (const pending of state.pendingCallees) {
-        const { callee, external, unresolved, importReceiver, foreignReceiver } = resolveSite(pending.site);
+        const { callee, external, unresolved, importReceiver, foreignReceiver, fallbackCallee } = resolveSite(pending.site);
         if (callee) {
             attachUse(callee, pending.use, pending.inReturnStatement, pending.fn);
             results.lookups.resolved++;
@@ -102,6 +103,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             results.deferredMethodUses.push({
                 receiver: foreignReceiver.imp, receiverRef: foreignReceiver, member: pending.site.name,
                 use: pending.use, inReturnStatement: pending.inReturnStatement, fn: pending.fn,
+                ...(fallbackCallee && { fallbackCallee }),
             });
             results.lookups.resolved++;
         } else if (importReceiver) {
