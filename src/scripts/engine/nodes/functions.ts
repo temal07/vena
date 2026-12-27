@@ -345,12 +345,13 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             // callee, and one declared later. With every callee resolved
             // after the walk, they are the general case.
             const target = placeholder(calleeName, node.range[0]);
-            state.pendingCalls.push({
-                site, argIndex, id: target.start, fallback: save,
+            // Where a stored argument goes; each piece of `push({ body: x })` too.
+            const storeFields = {
                 ...(storedInto !== undefined && stores(argIndex) && { storeTarget: throughWriteTarget(storedInto, save, true, false) }),
                 ...(storedOn !== undefined && stores(argIndex) && { storeOn: storedOn }),
-                ...(storing && !stores(argIndex) && { storesNothing: true }),
-            });
+                ...(storing && !stores(argIndex) && { storesNothing: true as const }),
+            };
+            state.pendingCalls.push({ site, argIndex, id: target.start, fallback: save, ...storeFields });
 
             // Gap 18: with no parameter to feed, fall through to the enclosing
             // target instead of dropping the argument. `x = y.replace(z)` used
@@ -384,7 +385,7 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
                         continue;
                     }
                     const piece = placeholder(calleeName, node.range[0]);
-                    state.pendingCalls.push({ site, argIndex, id: piece.start, fallback: save, key });
+                    state.pendingCalls.push({ site, argIndex, id: piece.start, fallback: save, key, ...storeFields });
                     state.currentFeedTargets = [piece];
                     state.currentFeedsInferred = false;
                     walkVariables((prop as TSESTree.Property).value, results, stack);

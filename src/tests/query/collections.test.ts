@@ -5,7 +5,10 @@
  * value to cb, and cb's result is the call's.
  */
 import { expect, test } from 'bun:test';
-import { reach } from './helpers';
+import { graphOf, reach } from './helpers';
+import { indexGraph, type Graph } from '../../scripts/query/graph';
+import { resolveTarget } from '../../scripts/query/address';
+import { traverse } from '../../scripts/query/traverse';
 
 const lines = (...l: string[]) => l.join("\n");
 
@@ -94,4 +97,49 @@ test("promises: then hands the value to its callback, and gives back the callbac
     expect(from).toEqual(expect.arrayContaining(["seen@4", "out@5", "kept@7"]));
     // `.then(() => 1)` gives back 1, not secret.
     expect(from).not.toContain("none@6");
+});
+
+test("collections: an object pushed into a list keeps each value under its key", async () => {
+    const src = lines(
+        "export function f(data: string) {",                                               // 1
+        "  const xs: { body: string; other: string }[] = []",                             // 2
+        "  xs.push({ body: data, other: 'x' })",                                          // 3
+        "  const yes = xs[0].body; const no = xs[0].other",                               // 4
+        "  for (const item of xs) { const alsoYes = item.body; const alsoNo = item.other }", // 5
+        "}",
+    );
+    const from = await reach(src, "m.ts:1:data", "forward");
+    expect(from).toEqual(expect.arrayContaining(["yes@4", "alsoYes@5"]));
+    for (const name of ["no@4", "alsoNo@5"]) expect(from).not.toContain(name);
+});
+
+test("collections: a push into an object imported from another file is stored", async () => {
+    const { graph, done } = await graphOf({
+        "state.ts": "export const state = { calls: [] as { v: string }[] }",
+        "use.ts": [
+            "import { state } from './state'",
+            "export function put(data: string) { state.calls.push({ v: data }) }",
+            "export function get() { for (const c of state.calls) { const b = c.v } }",
+        ].join("\n"),
+    });
+    try {
+        const [start] = resolveTarget(graph as Graph, "use.ts:2:data");
+        const r = traverse(graph as Graph, indexGraph(graph as Graph), start!, { direction: "forward", maxDepth: 30, maxNodes: 1000 });
+        expect(r.steps.map((s) => `${s.node.name}@${s.node.line}`)).toContain("b@3");
+    } finally {
+        await done();
+    }
+});
+
+test("objects: putting one property of an object into a literal carries only that property", async () => {
+    const src = lines(
+        "export function f(secret: string) {",                // 1
+        "  const st = { a: secret, b: 'safe' }",              // 2
+        "  const o1 = { file: st.b }; const o2 = [st.b]",     // 3
+        "  const o3 = { file: st.a }",                        // 4
+        "}",
+    );
+    const from = await reach(src, "m.ts:1:secret", "forward");
+    expect(from).toContain("o3@4");
+    for (const name of ["o1@3", "o2@3"]) expect(from).not.toContain(name);
 });

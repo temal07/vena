@@ -196,10 +196,13 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
             if (path !== undefined) out.intoPath = path;
             if (unwrapped !== undefined) {
                 out.unwrapped = unwrapped;
-                // `{ k: o.id }`: taken back out, it is still `.id` of o.
+                // `{ k: o.id }`: taken back out, it is still `.id` of o —
+                // and only `.id` of o went in, not the rest of it.
                 if (unwrapped === "part" && from !== undefined) {
                     out.unwrappedFrom = from;
                     if (fromPath !== undefined) out.unwrappedFromPath = fromPath;
+                    out.from = from;
+                    if (fromPath !== undefined) out.fromPath = fromPath;
                 }
             }
             if (inner !== undefined) out.inner = inner;
