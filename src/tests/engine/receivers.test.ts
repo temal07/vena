@@ -22,7 +22,9 @@ test("gap 20: a write through a non-null field feeds the field", () => {
 
 test("gap 20: Map.set and Set.add on a field feed the field", () => {
     const edges = feedsWithMarks(`class C { cache = new Map(); seen = new Set(); put(k, v) { this.cache.set(k, v); this.seen.add(k) } }`);
-    expect(edges).toEqual(expect.arrayContaining(["v -> cache", "k -> cache", "k -> seen"]));
+    expect(edges).toEqual(expect.arrayContaining(["v -> cache", "k -> seen"]));
+    // The key only finds the value again; it isn't stored as one.
+    expect(edges).not.toContain("k -> cache");
 });
 
 // Hono's HonoRequest: `(this.#validatedData ??= {})[target] = data`, read back

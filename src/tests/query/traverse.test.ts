@@ -327,7 +327,7 @@ const COMPUTED_FROM = [
     "const secret = 1",                         // 1
     "const opts = { timeout: secret }",         // 2
     "const sig = `${opts}`",                    // 3
-    "const out = sig.length",                   // 4
+    "const out = sig.label",                    // 4
 ].join("\n");
 
 test("traverse: a property key doesn't survive a hop that computes something new", async () => {

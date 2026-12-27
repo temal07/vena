@@ -160,12 +160,35 @@ function anonymousFunction(node: TSESTree.FunctionExpression | TSESTree.ArrowFun
  */
 function flowsAsValue(binding: Binding, node: TSESTree.Node): boolean {
     const parent = state.ancestors[state.ancestors.length - 2];
+    if (parent?.type === "CallExpression" && parent.arguments[0] === node && parent.callee.type === "MemberExpression" &&
+        !parent.callee.computed && parent.callee.property.type === "Identifier" && RESULT_IS_CALLBACKS.has(parent.callee.property.name)) {
+        return resultOfCallback(binding, node, parent);
+    }
     if (parent?.type === "CallExpression" && (parent.arguments as TSESTree.Node[]).includes(node) &&
         parent.callee.type === "MemberExpression" && !parent.callee.computed &&
         parent.callee.property.type === "Identifier" && ITEM_PARAMS[parent.callee.property.name] !== undefined) return false;
     const use: Use = { name: binding.name, line: node.loc?.start.line ?? -1, start: node.range[0], file: state.currentFile };
     markReturn(use);
     if (state.currentFeedTargets.length > 0) use.feeds = stampedFeeds(state.currentFeedTargets);
+    if (!use.feeds && !state.inReturnStatement) return false;
+    const when = conditionsHere();
+    if (when.length > 0) use.when = when;
+    attachUse(binding, use, state.inReturnStatement, state.currentFunction);
+    return true;
+}
+
+/**
+ * `p.then(cb)`'s value is what cb returns: cb's result lands where the call
+ * does, at that call. The argument's own placeholder is passed by: it would
+ * only send the function itself there, as a guess.
+ */
+function resultOfCallback(binding: Binding, node: TSESTree.Node, call: TSESTree.CallExpression): boolean {
+    const pending = state.pendingCalls.find((p) => p.id === state.currentFeedTargets[0]?.start);
+    const targets = pending?.fallback ?? [];
+    const top = state.ancestors.length - 2;   // the call
+    const use: Use = { name: binding.name, line: node.loc?.start.line ?? -1, start: node.range[0], file: state.currentFile, call: call.range[0] };
+    markReturn(use, "result", top);
+    if (targets.length > 0) use.feeds = stampedFeeds(targets, "result", top);
     if (!use.feeds && !state.inReturnStatement) return false;
     const when = conditionsHere();
     if (when.length > 0) use.when = when;
@@ -211,7 +234,20 @@ function flowsAsValue(binding: Binding, node: TSESTree.Node): boolean {
 const ITEM_PARAMS: Record<string, number[]> = {
     map: [0], flatMap: [0], filter: [0], forEach: [0], find: [0], findIndex: [0], findLast: [0],
     findLastIndex: [0], some: [0], every: [0], reduce: [1], reduceRight: [1], sort: [0, 1], toSorted: [0, 1],
+    // `p.then((v) => …)`: what p resolves to, whole — not an item of it.
+    then: [0],
 };
+
+/** Calls whose callback gets the receiver whole, not one of its items. */
+const WHOLE_RECEIVER = new Set(["then"]);
+/** `p.then(cb)`, `p.catch(cb)`: what the call gives back is what cb returns. */
+const RESULT_IS_CALLBACKS = new Set(["then", "catch"]);
+
+export function isPromiseResolve(node: TSESTree.Node): node is TSESTree.CallExpression {
+    return node.type === "CallExpression" && node.callee.type === "MemberExpression" && !node.callee.computed &&
+        node.callee.object.type === "Identifier" && node.callee.object.name === "Promise" &&
+        node.callee.property.type === "Identifier" && node.callee.property.name === "resolve" && node.arguments.length === 1;
+}
 
 /** The callback parameters a call like `xs.map((x) => …)` puts xs's items in.
  *  Empty unless the callback is written inline, so its parameters are known. */
@@ -273,10 +309,19 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
     // to no method of ours, the arguments go into the field's value. A
     // field whose class has its own `add` calls that instead — so this is
     // the call's fallback, decided in resolvePendingCalls, not a shortcut.
-    const storedInto = node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
-        calleeName !== undefined && STORING_METHODS.has(calleeName)
-        ? thisFieldOf(node.callee.object)
-        : undefined;
+    const storing = node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+        calleeName !== undefined && STORING_METHODS.has(calleeName);
+    const storedInto = storing ? thisFieldOf((node.callee as TSESTree.MemberExpression).object) : undefined;
+    // Any other receiver (`xs.push(v)`, `o.cache.set(k, v)`): its elements.
+    const storedOn = storing && storedInto === undefined ? (node.callee as TSESTree.MemberExpression).object : undefined;
+    // `set(k, v)` stores the value; the key is only how to find it again.
+    const stores = (argIndex: number) => calleeName !== "set" || argIndex === 1;
+
+    // `Promise.resolve(x)` is x, once awaited: walked as if the call weren't there.
+    if (isPromiseResolve(node)) {
+        for (const arg of node.arguments) walkVariables(arg, results, stack);
+        return true;
+    }
 
     if (calleeName !== undefined) {
         // Resolved after the walk (resolvePendingCalls), never here: see
@@ -302,7 +347,9 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             const target = placeholder(calleeName, node.range[0]);
             state.pendingCalls.push({
                 site, argIndex, id: target.start, fallback: save,
-                ...(storedInto !== undefined && { storeTarget: throughWriteTarget(storedInto, save, true, false) }),
+                ...(storedInto !== undefined && stores(argIndex) && { storeTarget: throughWriteTarget(storedInto, save, true, false) }),
+                ...(storedOn !== undefined && stores(argIndex) && { storeOn: storedOn }),
+                ...(storing && !stores(argIndex) && { storesNothing: true }),
             });
 
             // Gap 18: with no parameter to feed, fall through to the enclosing
@@ -356,7 +403,7 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             // Walk the object part of the member expression (e.g., 'obj' in 'obj.method').
             // For `xs.map((x) => …)`, its items also land in the callback's `x`.
             const items = itemTargets(node, calleeName);
-            if (items.length > 0) state.itemCalls.push({ call: node, targets: items });
+            if (items.length > 0) state.itemCalls.push({ call: node, targets: items, ...(WHOLE_RECEIVER.has(calleeName) && { whole: true }) });
             try {
                 walkVariables(node.callee.object, results, stack);
             } finally {

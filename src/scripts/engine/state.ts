@@ -171,7 +171,7 @@ export type EngineState = {
     /** Array-style calls whose receiver is being walked, innermost last: a
      *  value that lands as that call's receiver also feeds these parameters,
      *  one item at a time. See `itemFeeds` in shapes.ts. */
-    itemCalls: { call: TSESTree.Node; targets: Binding[] }[];
+    itemCalls: { call: TSESTree.Node; targets: Binding[]; whole?: true }[];
 };
 
 export const state: EngineState = {
@@ -306,6 +306,11 @@ type PendingCall = {
     /** Gap 20: for `this.x.push(arg)`, a write through field `x` — where the
      *  argument goes when the call reaches no parameter. */
     storeTarget?: Binding;
+    /** `xs.push(arg)`, `m.set(k, arg)` on anything but `this.x`: the
+     *  receiver, whose elements the argument joins (see elementStore). */
+    storeOn?: TSESTree.Node;
+    /** `m.set(arg, v)`'s key: with no method of ours, it goes nowhere. */
+    storesNothing?: true;
     /** Gap 26: this is one property of an object-literal argument. */
     key?: string;
 };

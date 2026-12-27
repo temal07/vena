@@ -17,7 +17,7 @@ test("pretty: the value's definition, and where each part comes from", async () 
     expect(out).toContain("made from");
     expect(out).toMatch(/ext\s+variable\s+:5/);
     expect(out).toContain("= one of EXTS");
-    expect(out).toContain('EXTS :2 = [".ts", ".js"]');
+    expect(out).toContain('EXTS[…] :2 = [".ts", ".js"]');
     expect(out).toMatch(/base\s+param of resolve\(\)/);
     expect(out).toContain("passed in as spec");
 });

@@ -75,7 +75,8 @@ function readOf(o: Occurrence): string[] {
  */
 function peeled(held: Path, keys: readonly string[]): Path | undefined {
     const n = Math.min(held.length, keys.length);
-    for (let i = 0; i < n; i++) if (held[i] !== keys[i]) return undefined;
+    // `[]`, an element, read or stored: it could be any one property.
+    for (let i = 0; i < n; i++) if (held[i] !== keys[i] && held[i] !== "[]" && keys[i] !== "[]") return undefined;
     return held.slice(n);
 }
 

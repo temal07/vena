@@ -492,7 +492,9 @@ export async function analyse(projectDir: string): Promise<{
       const how = deferredLandings.get(key);
       return [
         ...realParams.map((p) => {
-          const onto: Feed = { ...fed, name: p.name, file: p.file, line: p.line, start: p.start };
+          // Where the argument sat (`[h, r]` at `.1`) is carried over once, below.
+          const { into: _into, intoPath: _intoPath, from: _from, fromPath: _fromPath, ...rest } = fed;
+          const onto: Feed = { ...rest, name: p.name, file: p.file, line: p.line, start: p.start };
           if (how?.several) onto.inferred = true;
           return how ? carryLanding(landed(onto, argLanding(how.fnOf?.get(p) ?? how.fn, how.argIndex, how.key, p)), fed) : onto;
         }),

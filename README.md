@@ -234,6 +234,8 @@ Early and under active development.
 - functions passed around as values: a call through an object (`handlers.onSave(x)`, `handlers[k](x)`), a callback parameter (`f(v)`), a field (`this.handler(v)`) or a function another one returned reaches the functions that can be there (marked `~inferred` when there is more than one);
 - what arrives at each step (the value itself, a property of it, the value stored inside something, or a call's result), and which property;
 - values inside objects, followed by property path: a value stored at `o.auth.url` comes back out only through a read of `.auth.url` (or of `o` as a whole), through destructuring (`const { url } = …`), spreads (`{ ...{ k: v } }`), returns (`return o.auth`) and returned objects (`return { auth }`), up to 4 properties deep;
+- collections: a value put into an array, Set or Map (`push`, `add`, `set`, an array literal) comes back out as an element (`xs[i]`, `get`, `pop`, `for…of`, `map`/`forEach`, `[a, b] = xs`); an array literal keeps each element at its position; `.length`, `.size` and checks (`has`, `includes`, `indexOf`) carry none of the value;
+- promises: `p.then(cb)` hands p's value to an inline `cb`, and gives back what `cb` returns; `.catch` and `.finally` pass the value on;
 - the conditions a value moves under (`if`, `&&`, early returns), kept apart from the values themselves: in `return x ? a : b`, `x` only decides which one comes back;
 - forward and backward tracing with `vena-trace`: a readable layout and a flow diagram in the browser for people, and a plain layout for agents;
 - the real values each step held when your tests ran (`--values`, with `bun test`).
@@ -242,8 +244,9 @@ Early and under active development.
 - CommonJS `require()` / `module.exports`: those files are analysed but not linked to each other.
 - Method calls on untyped plain-JS objects are often left unresolved.
 - A function that takes callbacks mixes up its callers: every callback it is ever given is reached from every call of it (those steps are `~inferred`). A call on a call's result (`make()(x)`) isn't followed.
-- Values put into a collection by a method (`xs.push(v)`, `map.set(k, v)`) and `.then` callbacks aren't followed.
-- An array is one box: reading any element of `[a, b]` gives both `a` and `b`.
+- `.then` with a callback that isn't written inline (`p.then(handle)`), and chains (`p.then(a).then(b)`) past the first callback.
+- `add` and `set` on something not known to be a Set or Map are a guess (`~inferred`), and so is any element read through a computed key (`obj[k]` could be any property).
+- `.length` and `.size` carry nothing, so a number computed from them (`end = s.length + 1`) isn't traced back to `s`.
 - Classes declared inside a function, and values that alias each other through a parameter (`fill(p)` writing into `p`).
 
 **Next:**

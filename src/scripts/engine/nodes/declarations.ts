@@ -6,7 +6,7 @@ import type { Results, Scope } from "../../types";
 import { newedClassOf, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf } from "../scope";
-import { itemFeeds, stampedFeeds, markReturn } from "../shapes";
+import { ELEMENT, itemFeeds, stampedFeeds, markReturn } from "../shapes";
 import { state } from "../state";
 import { trace } from "../trace-hook";
 import { makeUse } from "../uses";
@@ -83,6 +83,16 @@ export function visitVariableDeclaration(node: TSESTree.VariableDeclaration, res
             for (const [key, names] of Object.entries(slot.keys ?? {})) {
                 for (const name of names) state.declaratorKeys.set(name.start, key);
             }
+        }
+        // `const [a, b] = xs`: each name takes an element.
+        if (decl.id.type === "ArrayPattern") {
+            let spread = false;
+            decl.id.elements.forEach((element, index) => {
+                if (element?.type === "RestElement") spread = true;
+                const id = element?.type === "AssignmentPattern" ? element.left : element;
+                // `const [a, b] = xs`: a takes position 0; `...rest` takes whatever is left.
+                if (id?.type === "Identifier") state.declaratorKeys.set(id.range[0], spread ? ELEMENT : String(index));
+            });
         }
         const newed = newedClassOf(decl.init);
         if (newed && targets.length === 1 && !targets[0]!.typeName) targets[0]!.typeName = newed;
