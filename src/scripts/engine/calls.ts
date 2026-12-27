@@ -51,9 +51,19 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
         }
         return found ?? undefined;
     };
+    // `xs.push({ body: x })`: x is at `.body` of the element.
+    const keyedBy = (key: string | undefined, feeds: Feed[]) => key === undefined ? feeds
+        : feeds.map((f) => ({ ...f, intoPath: `${f.intoPath ?? f.into}.${key}` }));
     for (const call of state.pendingCalls) {
-        const { callee, importReceiver, foreignReceiver, fallbackCallee } = resolveSite(call.site);
         const name = call.site.name;
+        // `state.calls.push(x)` with `state` imported: push is always the
+        // array's, so it stores here rather than waiting for a method lookup
+        // in the other file that will find none.
+        if (call.storeOn && (name === "push" || name === "unshift")) {
+            const stored = elementStore(call.storeOn, call.site.chain, call.site.thisClass, name);
+            if (stored.length > 0) { answers.set(call.id, keyedBy(call.key, stored)); continue; }
+        }
+        const { callee, importReceiver, foreignReceiver, fallbackCallee } = resolveSite(call.site);
         if (foreignReceiver) {
             const entry = {
                 callee: foreignReceiver.imp, member: name, receiver: foreignReceiver,
@@ -109,14 +119,15 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             trace("resolve", `call ${name}(arg ${call.argIndex}) -> through a value, resolved once the graph is built`);
             continue;
         }
+        const keyed = (feeds: Feed[]) => keyedBy(call.key, feeds);
         answers.set(call.id, params
             ? params.map((param) => landed({ ...feedOf(param, false), call: call.site.start }, argLanding(callee, call.argIndex, call.key, param)))
             : call.storeTarget
-                ? [{ ...feedOf(call.storeTarget, false), shape: "contained" as const, into: ELEMENT }]
+                ? keyed([{ ...feedOf(call.storeTarget, false), shape: "contained" as const, into: ELEMENT }])
                 : call.storesNothing
                 ? []
                 : call.storeOn && (stored = elementStore(call.storeOn, call.site.chain, call.site.thisClass, call.site.name)).length > 0
-                ? stored
+                ? keyed(stored)
                 : call.fallback.map((target) => throughUnknownCall(feedOf(target, true))));
         trace("resolve", params
             ? `call ${name}(arg ${call.argIndex}${call.key ? `.${call.key}` : ""}) -> ${params.map((p) => p.name).join(", ") || "no parameter reads it"}`
