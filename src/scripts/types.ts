@@ -61,6 +61,9 @@ export type Kind = "function" |
      *  (or the result) of a call made through a value (`h.fn(x)`, `f(v)` with
      *  `f` a parameter), until the functions that value can hold are found. */
     "slot" |
+    /** A call we can't see into (a package's, an unresolved one) whose
+     *  result goes nowhere: where the values passed to it end. */
+    "call" |
     /** A runtime global holding data (`process`, `window`, `localStorage`):
      *  one node for the whole project, with no file or line of its own. */
     "global"

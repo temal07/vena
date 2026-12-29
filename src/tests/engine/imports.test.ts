@@ -98,10 +98,10 @@ test("arguments to an imported function map by position", async () => {
 // The design's safety property: an unresolved placeholder keeps its negative
 // start, which can't match any node id, so step 4's existing guard drops it.
 // Getting this wrong produces no edge — never a wrong one.
-test("an import that resolves to nothing produces no edge and no crash", async () => {
+test("an import that resolves to nothing ends its argument at the call, no crash", async () => {
     expect(await crossFileEdges({
         "main.ts": `import { greet } from "./nowhere"; const who = "ada"; greet(who);`,
-    })).toEqual([]);
+    })).toEqual(["who -> greet()"]);
 });
 
 test("an argument with no matching parameter is dropped, not misrouted", async () => {

@@ -8,8 +8,8 @@ import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
 import type { Binding, ForeignReceiver, Graph, GraphEdge, GraphNode, Guard, Occurrence, Results, Use } from "../types";
 import { DATA_GLOBALS } from "../globals";
-import { dirname, isAbsolute, join, resolve } from "path";
-import { allowsJsx, isProjectSource } from "./files";
+import { dirname, isAbsolute, join, relative, resolve } from "path";
+import { allowsJsx, isProjectSource, isTestFile } from "./files";
 import { aliasCandidates, readPathsConfig } from "./config";
 import { resolveExportedName, resolveImport } from "./imports";
 import { functionValues } from "./function-values";
@@ -236,10 +236,16 @@ export async function analyse(projectDir: string): Promise<{
   // yields a parameter — a package, an unlinked import, or no parameter at
   // that position. Filled up front, so each skip below falls back to it.
   const deferredFallbacks = new Map<string, Feed[]>();
+  // Call ends (see endFor in calls.ts), and the deferred arguments whose
+  // callee we can read after all: those don't end in the call, they are
+  // simply not read by it.
+  const callEnds = new Set<string>();
+  const readInside = new Set<string>();
   for (const fileResults of Object.values(treeResults)) {
     for (const d of fileResults.deferredCallFeeds) {
       deferredFallbacks.set(nodeId(d.callee.file, d.id), d.fallback);
     }
+    for (const decl of fileResults.declarations) if (decl.kind === "call") callEnds.add(nodeId(decl.file, decl.start));
   }
 
   for (const fileResults of Object.values(treeResults)) {
@@ -290,7 +296,10 @@ export async function analyse(projectDir: string): Promise<{
       for (const d of fileResults.deferredCallFeeds) {
         if (d.callee !== binding || d.member !== undefined) continue;
         const realParams = argTargets(realDec, d.argIndex, d.key);
-        if (!realParams) continue;
+        if (!realParams) {
+          if (realDec.kind === "function" || realDec.kind === "class") readInside.add(nodeId(binding.file, d.id));
+          continue;
+        }
         // Set the key value pair HERE ("file.ts:-1": the parameters it reaches)
         deferredFeedResolutions.set(nodeId(binding.file, d.id), realParams);
         deferredLandings.set(nodeId(binding.file, d.id), { fn: realDec, argIndex: d.argIndex, key: d.key });
@@ -431,8 +440,12 @@ export async function analyse(projectDir: string): Promise<{
           realParams.push(param);
         }
       }
-      if (methods.length === 0 || (realParams.length === 0 && methods.every((m) => argTargets(m, d.argIndex, d.key) === undefined))) continue;
+      if (methods.length === 0) continue;
       const key = nodeId(d.callee.file, d.id);
+      if (realParams.length === 0 && methods.every((m) => argTargets(m, d.argIndex, d.key) === undefined)) {
+        readInside.add(key);
+        continue;
+      }
       deferredFeedResolutions.set(key, realParams);
       deferredLandings.set(key, { fn: methods[0]!, argIndex: d.argIndex, key: d.key, fnOf, several: methods.length > 1 });
     }
@@ -502,9 +515,11 @@ export async function analyse(projectDir: string): Promise<{
       ];
     }
     if (aroundFeeds.has(key)) return around.map((e) => carryLanding(withShape(e, fed.shape), fed));
-    const fallback = deferredFallbacks.get(key);
+    let fallback = deferredFallbacks.get(key);
     if (!fallback) return [fed];
+    if (readInside.has(key)) fallback = fallback.filter((f) => !callEnds.has(nodeId(f.file, f.start)));
     // A slot (see function-values.ts) is no guess: the call is through a value.
+    // Nor is a call end (endFor): the value really is passed to that call.
     return fallback.flatMap(expandDeferred).map((e) => ({
       ...carryLanding(withShape(e, fed.shape), fed),
       inferred: e.start >= SLOT_BASE ? e.inferred === true || fed.inferred === true : true,
@@ -636,6 +651,7 @@ export async function analyse(projectDir: string): Promise<{
 
   // Step 5: calls made through a value, now that the whole graph exists.
   functionValues(graph, Object.values(treeResults).flatMap((r) => r.valueCalls), (holder) => linkedImports.get(holder));
+  pruneCallEnds(graph);
 
   // Imports, so an address can name data by the name a file imports it as.
   graph.imports = [];
@@ -662,4 +678,35 @@ export async function analyse(projectDir: string): Promise<{
   const unlinkedImports = imports.noFile + imports.noDeclaration;
 
   return {graph, filesAnalysed: Object.keys(treeResults).length, lookups, skipped, unlinkedImports, imports};
+}
+
+/**
+ * Call ends (see endFor in engine/calls.ts) are where data leaves the code we
+ * can read, so only data counts: a function handed to a call (`useEffect(fn)`,
+ * `router.post(path, handler)`) is a callback, not a value going out, and a
+ * test's `expect(x).toBe(y)` is no destination. An end nothing reaches any
+ * more — those, or the guesses of a call that found its function — goes too.
+ */
+function pruneCallEnds(graph: Graph): void {
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const isEnd = (id: string) => byId.get(id)?.kind === "call";
+  const dropped = new Set<string>();
+  graph.edges = graph.edges.filter((edge) => {
+    if (!isEnd(edge.target)) return true;
+    const end = byId.get(edge.target)!;
+    const source = byId.get(edge.source);
+    const keep = source?.kind !== "function" && source?.kind !== "class" && !isTestFile(relative(graph.root, end.file));
+    if (!keep) dropped.add(`${edge.source}>${edge.target}`);
+    return keep;
+  });
+  const reached = new Set<string>();
+  for (const edge of graph.edges) if (isEnd(edge.target)) reached.add(edge.target);
+  graph.nodes = graph.nodes.filter((n) => n.kind !== "call" || reached.has(n.id));
+  // A use that only fed a dropped end is a plain use again (see usesLine).
+  if (dropped.size === 0) return;
+  for (const node of graph.nodes) {
+    for (const use of node.uses) {
+      if (use.feeds) use.feeds = use.feeds.filter((fed) => !dropped.has(`${node.id}>${nodeId(fed.file, fed.start)}`));
+    }
+  }
 }
