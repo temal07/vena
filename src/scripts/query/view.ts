@@ -20,6 +20,7 @@ import { relative } from "path";
 import { readFileSync } from "fs";
 import type { Graph, GraphEdge, GraphIndex, GraphNode, Occurrence, TraceResult, TraceStep } from "./graph";
 import { hopSites } from "./conditions";
+import { isTestFile } from "../analyse/files";
 
 export type ViewOptions = {
     direction: "forward" | "backward";
@@ -106,10 +107,7 @@ export type TraceView = {
     stepCount: number;
 };
 
-/** A test file: `*.test.ts`, `*.spec.ts`, or anything under a tests folder. */
-export function isTestFile(file: string): boolean {
-    return /(^|\/)(tests?|__tests__)\//.test(file) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(file);
-}
+export { isTestFile };
 
 type Tree = { step: TraceStep; children: Tree[] };
 

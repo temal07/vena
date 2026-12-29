@@ -267,6 +267,8 @@ export type CallSite = {
     /** The callee expression, for a call made through a value. */
     callee?: TSESTree.Node;
     line?: number;
+    /** Nothing takes the call's result: `log(x);`, `await send(x);`. */
+    discarded?: true;
 };
 
 /**

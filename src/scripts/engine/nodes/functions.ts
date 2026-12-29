@@ -263,6 +263,40 @@ function itemTargets(node: TSESTree.CallExpression | TSESTree.NewExpression, cal
     });
 }
 
+/** Promise methods that hand on what the call gave: `send(x).catch(log)`. */
+const CHAINED = new Set(["then", "catch", "finally"]);
+
+/**
+ * True when nothing takes the call's result: it is a statement of its own,
+ * once `await`, `void`, `!`-free wrappers and `.then`/`.catch` chains are
+ * looked through. `if (has(x))` uses its result; `log(x);` doesn't.
+ */
+function resultDiscarded(node: TSESTree.CallExpression | TSESTree.NewExpression): boolean {
+    const ancestors = state.ancestors;
+    let child: TSESTree.Node = node;
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+        const parent = ancestors[i]!;
+        if (parent === child) continue;
+        if (parent.type === "ExpressionStatement") return true;
+        if (parent.type === "AwaitExpression" || parent.type === "ChainExpression" ||
+            parent.type === "TSNonNullExpression" || parent.type === "TSAsExpression" ||
+            (parent.type === "UnaryExpression" && parent.operator === "void")) {
+            child = parent;
+            continue;
+        }
+        // `send(x).catch(log)`: the chain's own call is the statement. The
+        // receiver is walked straight from the call, skipping the member.
+        if (parent.type === "CallExpression" && parent.callee.type === "MemberExpression" &&
+            parent.callee.object === child && !parent.callee.computed &&
+            parent.callee.property.type === "Identifier" && CHAINED.has(parent.callee.property.name)) {
+            child = parent;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 /** Returns true when the walk should not go on into this node's children. */
 export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression, results: Results, stack: Scope[]): boolean {
     let calleeName: string | undefined;
@@ -334,6 +368,7 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             thisClass: state.thisClass,
             callee: node.callee,
             line: node.loc.start.line,
+            ...(resultDiscarded(node) && { discarded: true as const }),
         };
 
         let save;
