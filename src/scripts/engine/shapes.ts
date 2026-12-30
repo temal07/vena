@@ -349,13 +349,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
             // Inside an object or array. Gap 26 splits an object-literal
             // argument by property, so there the property's value lands itself.
             case "Property": {
-                const object = state.ancestors[i - 2];
-                const call = state.ancestors[i - 3];
-                const isArgPiece = object?.type === "ObjectExpression" && !parent.computed && parent.value === child &&
-                    (call?.type === "CallExpression" || call?.type === "NewExpression") &&
-                    (call.arguments as TSESTree.Node[]).includes(object);
-                if (isArgPiece) {
-                    at = i - 2;
+                const argAt = !parent.computed && parent.value === child ? argPieceAt(i - 2) : undefined;
+                if (argAt !== undefined) {
+                    at = argAt;
                     return landing(child, shape);
                 }
                 candidate = parent.value === child ? keyName(parent) : undefined;
@@ -424,6 +420,35 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
         }
     }
     return landing(state.ancestors[0]!, shape);
+}
+
+/** Casts and `!`: the object literal inside is the one passed. */
+export const ARG_WRAPPERS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion"]);
+
+/**
+ * When the object literal at `ancestors[i]` is split into argument pieces
+ * (walkArgument in nodes/functions.ts): the index of the argument itself,
+ * just below the call. The path is the one walkArgument takes — `&&`, `||`
+ * and `??`'s right side, `?:`'s branches, casts, and spreads into another
+ * object literal that is split in turn.
+ */
+function argPieceAt(i: number): number | undefined {
+    if (state.ancestors[i]?.type !== "ObjectExpression") return undefined;
+    for (let j = i; j > 0; j--) {
+        const node = state.ancestors[j]!;
+        const up = state.ancestors[j - 1]!;
+        if (up.type === "CallExpression" || up.type === "NewExpression") {
+            return (up.arguments as TSESTree.Node[]).includes(node) ? j : undefined;
+        }
+        const passes =
+            (up.type === "LogicalExpression" && up.right === node) ||
+            (up.type === "ConditionalExpression" && up.test !== node) ||
+            (ARG_WRAPPERS.has(up.type) && (up as TSESTree.TSAsExpression).expression === node) ||
+            (up.type === "ObjectExpression" && node.type === "SpreadElement") ||
+            (up.type === "SpreadElement" && up.argument === node && state.ancestors[j - 2]?.type === "ObjectExpression");
+        if (!passes) return undefined;
+    }
+    return undefined;
 }
 
 /**
