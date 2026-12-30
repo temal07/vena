@@ -307,6 +307,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
             case "TSSatisfiesExpression":
             case "TSTypeAssertion":
             case "ChainExpression":
+            // `<C a={x} />`: x is the prop, as `{ a: x }` would be (nodes/jsx.ts).
+            case "JSXExpressionContainer":
+            case "JSXAttribute":
                 pure = wasPure;
                 onObject = wasOnObject;
                 break;
