@@ -118,6 +118,19 @@ test("context types: a function returned where a function type is declared takes
         .toContain("raw -> r");
 });
 
+// Hono's compose() says what it returns with the function type written out,
+// `((context: Context, next?: Next) => Promise<Context>)`, not a name. Its
+// returned arrow's `context` was typed by nothing, so `context.error = err`
+// landed on the parameter and never on Context's `error` field.
+test("context types: a function type written out gives its parameter types too", () => {
+    expect(feedsWithMarks(`${CTX} const mw = (): ((c: Ctx, n?: number) => any) => { return async (c, n) => { const r = c.req.raw; return r } };`))
+        .toContain("raw -> r");
+    expect(feedsWithMarks(`${CTX} const h: ((c: Ctx) => any) | undefined = (c) => { const r = c.req.raw; return r };`))
+        .toContain("raw -> r");
+    expect(feedsWithMarks(`class Ctx { error = undefined } function compose(): (c: Ctx) => void { return (c) => { try {} catch (err) { c.error = err } } }`))
+        .toContain("err -> error");
+});
+
 test("context types: a parameter's own annotation wins", () => {
     const edges = feedsWithMarks(`class Req { raw = 1 } class Other { own = 2 } class Ctx { req = new Req() } type Handler = (c: Ctx) => any; const h: Handler = (c: Other) => { const a = c.own; const b = c.req; return a };`);
     expect(edges).toContain("own -> a");

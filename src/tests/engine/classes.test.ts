@@ -316,3 +316,17 @@ test("gap 25: reading this.m without calling it is a use of the method", () => {
     expect(feedsWithMarks(`class A { handle(e) { return e } go() { const cb = this.handle; return cb } }`))
         .toContain("handle -> cb");
 });
+
+// A class declared inside a function was looked for only among the file's
+// top-level names, so `new C(x).v` there read nothing (flow case c16).
+test("an instance of a class declared inside a function reads that class's fields", () => {
+    expect(feedsWithMarks(`function run(secret) { class C { v; constructor(v) { this.v = v } } const c = new C(secret); const out = c.v }`))
+        .toContain("v -> out");
+    // The nearest class of that name wins over the file's.
+    const edges = feedsByLine([
+        "class C { v = 1 }",
+        "function run(secret) { class C { v; constructor(v) { this.v = v } } const c = new C(secret); const out = c.v }",
+    ]);
+    expect(edges).toContain("v@2 -> out@2");
+    expect(edges).not.toContain("v@1 -> out@2");
+});

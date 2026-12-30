@@ -165,3 +165,26 @@ test("callee provenance: a field called with no function found still feeds the r
     );
     expect(await reach(src, "m.ts:2:r", "backward")).toEqual(expect.arrayContaining(["cb@2", "o@2"]));
 });
+
+// Hono's compose() calls `onError(err, c)`: the app's own default handler, or
+// any of the dozens of handlers its tests install. Over the cap, the call
+// found nothing at all, and the error never reached the default handler.
+test("function values: over the cap, a call outside the tests still reaches the app's own functions", async () => {
+    const handlers = Array.from({ length: 21 }, (_, i) => `run((e) => { const seen${i} = e })`).join("\n");
+    const { graph, done } = await graphOf({
+        "app.ts": lines(
+            "declare function src(): Error",                                                   // 1
+            "const fallback = (err: Error) => { const shown = err }",                          // 2
+            "export function run(onError: (e: Error) => void = fallback) { const err = src(); onError(err) }", // 3
+            "run(fallback)",                                                                   // 4
+        ),
+        "app.test.ts": `import { run } from "./app"\n${handlers}`,
+    });
+    const [start] = resolveTarget(graph as Graph, "app.ts:3:err");
+    const found = traverse(graph as Graph, indexGraph(graph as Graph), start!, { maxDepth: 10, maxNodes: 1000 }).steps.map((s) => `${s.node.name}@${s.node.line}`);
+    expect(found).toContain("shown@2");
+    // A guess: the tests' handlers are left out, so strict traces drop it.
+    const strict = traverse(graph as Graph, indexGraph(graph as Graph), start!, { maxDepth: 10, maxNodes: 1000, strict: true }).steps.map((s) => `${s.node.name}@${s.node.line}`);
+    expect(strict).not.toContain("shown@2");
+    await done();
+});

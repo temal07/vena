@@ -4,7 +4,7 @@
  */
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import type { Binding, ParamSlot, Results, Scope, Use } from "../../types";
-import { declareField, receiverOf, STORING_METHODS, thisFieldOf, throughWriteTarget, typeNameOf } from "../classes";
+import { declareField, functionTypeIn, receiverOf, STORING_METHODS, thisFieldOf, throughWriteTarget, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf, makeBinding, placeholder } from "../scope";
 import { ARG_WRAPPERS, stampedFeeds, markReturn } from "../shapes";
@@ -94,11 +94,18 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
     if (declaredAs) {
         slots.forEach((slot, index) => {
             const only = slot.names.length === 1 ? slot.names[0] : undefined;
-            if (only && !only.typeName && !slot.keys && !slot.rest) only.contextType = { alias: declaredAs, index };
+            if (!only || only.typeName || slot.keys || slot.rest) return;
+            // Written out: the type at that position is the parameter's own.
+            if (typeof declaredAs !== "string") {
+                const typeName = typeNameOf((declaredAs.params[index] as { typeAnnotation?: TSESTree.TSTypeAnnotation } | undefined)?.typeAnnotation);
+                if (typeName) only.typeName = typeName;
+                return;
+            }
+            only.contextType = { alias: declaredAs, index };
         });
     }
     // `(): H => async (c) => …` — an arrow's expression body is what it returns.
-    const returnsType = typeNameOf(node.returnType);
+    const returnsType = functionTypeIn(node.returnType);
     if (returnsType && (node.body?.type === "ArrowFunctionExpression" || node.body?.type === "FunctionExpression")) {
         state.functionTypeOf.set(node.body, returnsType);
     }
@@ -123,7 +130,7 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
         savedFunction: state.currentFunction,
         savedInReturn: state.inReturnStatement,
         savedThisClass: state.thisClass,
-        fnReturnType: typeNameOf(node.returnType) ?? null,
+        fnReturnType: functionTypeIn(node.returnType) ?? null,
     });
     // `this`: an arrow keeps the one around it; a method's is its class;
     // any other function gets a `this` of its own, which is no class we know.

@@ -5,6 +5,7 @@
  * `flow.ts` (and `debug.ts`) consume them across every file in a project
  * to build the final dependency graph.
  */
+import type { TSESTree } from "@typescript-eslint/typescript-estree";
 
 /**
  * The category of a `Binding`. Roughly "what kind of thing was declared":
@@ -93,6 +94,10 @@ export type Kind = "function" |
  * (`title.trim()`, `a + 1`, a template string). Listed from weakest to
  * strongest; nested changes keep the strongest.
  */
+/** A function type as declared: an alias's name (`H`), or the type written
+ *  out (`(c: Ctx) => R`). See `functionTypeOf` in engine/state.ts. */
+export type FunctionType = string | TSESTree.TSFunctionType;
+
 export type FlowShape = "same" | "part" | "contained" | "result" | "computed";
 
 export type ParamSlot = {
@@ -365,8 +370,9 @@ export type Scope = {
      *  restoring one without the other silently mislabels edges. */
     savedFeedsInferred?: boolean;
     /** Function scopes only: the function type the function says it returns
-     *  (`(): H => …`), or null when it says none. Blocks leave it unset. */
-    fnReturnType?: string | null;
+     *  (`(): H => …`, or written out: `(): ((c: Ctx) => R) => …`), or null
+     *  when it says none. Blocks leave it unset. */
+    fnReturnType?: FunctionType | null;
     /** The `currentFunction` that was active just before entering this
      *  scope, restored when the scope is popped so flow tracking doesn't
      *  leak into or out of the scope it doesn't belong to. */

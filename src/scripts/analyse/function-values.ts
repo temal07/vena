@@ -13,7 +13,9 @@
  * reach the finished graph.
  */
 import { argLanding, argTargets, SLOT_BASE, strongerShape } from "../engine";
+import { relative } from "node:path";
 import { indexGraph } from "../query/graph";
+import { isTestFile } from "./files";
 import { traverse } from "../query/traverse";
 import type { Binding, Graph, GraphEdge, GraphNode, Occurrence, ValueCall } from "../types";
 
@@ -65,11 +67,12 @@ export function functionValues(
                 found = functionsOf(graph, index, start!, call.path, call.open === true);
                 memo.set(memoKey, found);
             }
-            if (found.length === 0 || found.length > MAX_FUNCTIONS) {
+            const reaches = withinReach(graph.root, call, found);
+            if (reaches.length === 0) {
                 next.push(call);
                 continue;
             }
-            added.push(...wire(index, returnsTo, call, found));
+            added.push(...wire(index, returnsTo, call, reaches, reaches.length < found.length));
             done.add(call);
             resolved++;
         }
@@ -185,9 +188,24 @@ function functionsOf(graph: Graph, index: ReturnType<typeof indexGraph>, start: 
     return [...found.values()];
 }
 
-/** The edges `call` gets now that it reaches `functions`. */
-function wire(index: ReturnType<typeof indexGraph>, returnsTo: Map<string, GraphNode[]>, call: ValueCall, functions: GraphNode[]): GraphEdge[] {
-    const inferred = functions.length > 1;
+/**
+ * The functions a call is wired to: all it can be, up to MAX_FUNCTIONS. Past
+ * that, a call outside the tests is wired to the ones outside them when they
+ * alone are few enough — Hono's `onError(err, c)` can be its own default
+ * handler or any of the dozens a test file installs, and the tests' are no
+ * reason to lose the one the app has. None, when even those are too many.
+ */
+function withinReach(root: string, call: ValueCall, found: GraphNode[]): GraphNode[] {
+    if (found.length <= MAX_FUNCTIONS) return found;
+    if (isTestFile(relative(root, call.file))) return [];
+    const ours = found.filter((fn) => !isTestFile(relative(root, fn.file)));
+    return ours.length <= MAX_FUNCTIONS ? ours : [];
+}
+
+/** The edges `call` gets now that it reaches `functions`; `some`: there are
+ *  others it can reach too, so even one is a guess. */
+function wire(index: ReturnType<typeof indexGraph>, returnsTo: Map<string, GraphNode[]>, call: ValueCall, functions: GraphNode[], some = false): GraphEdge[] {
+    const inferred = functions.length > 1 || some;
     const edges: GraphEdge[] = [];
     // Each argument, from wherever it came, into each function's parameter.
     for (const arg of call.args) {

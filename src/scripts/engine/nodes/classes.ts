@@ -3,7 +3,7 @@
  */
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import type { Results, Scope } from "../../types";
-import { declareField, fieldNameOf, newedClassOf, typeNameOf } from "../classes";
+import { declareField, fieldNameOf, functionTypeIn, newedClassOf, typeNameOf } from "../classes";
 import { chainOf, makeBinding } from "../scope";
 import { state } from "../state";
 import { walkVariables } from "../walk";
@@ -35,7 +35,7 @@ export function visitPropertyDefinition(node: TSESTree.PropertyDefinition | TSES
         results.declarations.push(methodBinding);
         state.methodBindings.push({ binding: methodBinding, scope: stack[stack.length - 1]! });
         if (value.type === "FunctionExpression") state.nextFunctionIsMethod = true;
-        const declared = typeNameOf(node.typeAnnotation);
+        const declared = functionTypeIn(node.typeAnnotation);
         if (declared) state.functionTypeOf.set(value, declared);
         const previous = state.currentFeedTargets;
         const previousInferred = state.currentFeedsInferred;
