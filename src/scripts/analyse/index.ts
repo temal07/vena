@@ -11,11 +11,13 @@ import { DATA_GLOBALS } from "../globals";
 import { dirname, isAbsolute, join, relative, resolve } from "path";
 import { allowsJsx, isProjectSource, isTestFile } from "./files";
 import { aliasCandidates, readPathsConfig } from "./config";
+import { readWorkspacePackages, workspaceCandidates } from "./workspaces";
 import { resolveExportedName, resolveImport } from "./imports";
 import { functionValues } from "./function-values";
 
 export { allowsJsx, isProjectSource } from "./files";
 export { aliasCandidates, parseJsonc } from "./config";
+export { readWorkspacePackages, workspaceCandidates } from "./workspaces";
 export { resolveImport } from "./imports";
 
 type Feed = NonNullable<Use["feeds"]>[number];
@@ -114,7 +116,10 @@ export async function analyse(projectDir: string): Promise<{
     return text.length > MAX_SNIPPET ? `${text.slice(0, MAX_SNIPPET)}…` : text;
   }
 
-  const glob = new Glob("**/*.{ts,tsx,js,jsx,mjs,cjs}");
+  // package.json rides along in the same scan: the workspace resolver needs
+  // every one of them, and a second walk of the tree would cost more than
+  // the whole scan does on a repo with node_modules installed.
+  const glob = new Glob("**/{package.json,*.{ts,tsx,js,jsx,mjs,cjs}}");
 
   // Step 0: collect the file list before parsing any of it. Scanning and
   // parsing used to be one pass, which meant the set of project files wasn't
@@ -123,11 +128,13 @@ export async function analyse(projectDir: string): Promise<{
   // only do by asking which of them exists. Splitting the pass costs one extra
   // traversal of an in-memory list and makes that question answerable.
   const sourcePaths: string[] = [];
+  const packageJsonPaths: string[] = [];
   for await (const file of glob.scan(projectDir)) {
     // disregards non-project source files
     // specified in the isProjectSource function
     if (!isProjectSource(file)) continue;
-    sourcePaths.push(resolve(projectDir, file));
+    if (file === "package.json" || file.endsWith("/package.json")) packageJsonPaths.push(resolve(projectDir, file));
+    else sourcePaths.push(resolve(projectDir, file));
   }
   const projectFiles = new Set(sourcePaths);
 
@@ -137,19 +144,34 @@ export async function analyse(projectDir: string): Promise<{
   // imports on excalidraw, and each one hid a whole subtree.
   const pathsConfig = await readPathsConfig(projectDir);
   const usesAliases = Object.keys(pathsConfig.paths).length > 0;
-  const resolveSpecifier: SpecifierResolver = usesAliases
+  // Workspace packages: a monorepo's packages import each other by the
+  // name in their package.json, which reads as a dependency unless something
+  // says otherwise — 42% of Documenso's imports were these, and every edge
+  // between its packages was missing.
+  const workspaces = await readWorkspacePackages(packageJsonPaths);
+  const firstReal = (candidates: string[]) => candidates.find((candidate) => resolveImport(candidate, projectFiles));
+  const resolveSpecifier: SpecifierResolver = usesAliases || workspaces.size
     ? (raw, importerFile) => {
         if (raw.startsWith(".")) return resolve(dirname(importerFile), raw);
-        const candidates = aliasCandidates(raw, pathsConfig);
+        // tsconfig `paths` first: it is the project saying outright what a
+        // specifier means, and a package name it maps is mapped on purpose.
+        const aliased = usesAliases ? aliasCandidates(raw, pathsConfig) : [];
+        // A matched pattern with several targets is a fallback list; the first
+        // one that names a real file is the one meant.
+        const viaAlias = firstReal(aliased);
+        if (viaAlias) return viaAlias;
+        // Then the workspace: only a candidate that is a real project file
+        // counts. A sibling package whose entry is build output (`dist/`) has
+        // no source here to link to, so it stays the package it was.
+        const viaWorkspace = firstReal(workspaceCandidates(raw, workspaces));
+        if (viaWorkspace) return viaWorkspace;
         // No pattern matched, so this really is a package — leave it as written
         // so it stays distinguishable from an in-project import that failed.
-        if (!candidates.length) return raw;
-        // A matched pattern with several targets is a fallback list; the first
-        // one that names a real file is the one meant. Falling back to
-        // candidates[0] when none do keeps the failure *visible*: it is an
-        // absolute path, so the unlinked counter sees an in-project miss rather
-        // than mistaking it for a dependency.
-        return candidates.find((candidate) => resolveImport(candidate, projectFiles)) ?? candidates[0]!;
+        // An alias that matched but found no file falls back to its first
+        // target, which keeps the failure *visible*: it is an absolute path, so
+        // the unlinked counter sees an in-project miss rather than mistaking it
+        // for a dependency.
+        return aliased[0] ?? raw;
       }
     : relativeSpecifierResolver;
 
@@ -272,16 +294,23 @@ export async function analyse(projectDir: string): Promise<{
 
       // Ask the module for the name *it* knows this by, and let it forward the
       // question through as many re-exports as it takes.
+      const forwardedTo = new Set<string>();
       const realDec = resolveExportedName(
         resolvedSource,
         binding.imported ?? binding.name,
         treeResults,
         analysedFiles,
         new Set(),
+        forwardedTo,
       );
 
       if (!realDec) {
-        if (scored) imports.noDeclaration++;
+        // A project module that republishes a dependency's name (`export {
+        // Button } from "react-email"`) has nothing of ours behind it. Counting
+        // it as a miss made the unlinked number grow every time more imports
+        // were resolved into the project — workspace packages are full of
+        // these barrels — when no edge was missing at all.
+        if (scored) forwardedTo.size ? imports.external++ : imports.noDeclaration++;
         continue;
       }
       if (scored) imports.linked++;
