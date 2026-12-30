@@ -55,6 +55,8 @@ test("an object literal passed through &&, ?:, a spread or a cast keeps its keys
 test("a property of an object-literal argument ends at a call we can't see into under its key", () => {
     expect(feedsWithKeys(`function g(mailer, user) { mailer.send({ to: user.email }) }`)).toContain("user -[contained .to]-> mailer.send()");
     expect(feedsWithKeys(`function g(mailer, user, c) { mailer.send(c && { to: user }) }`)).toContain("user -[contained .to]-> mailer.send()");
+    // Passed through to the result, it is computed from the call, under no key.
+    expect(feedsWithKeys(`async function g(url, b) { const res = await fetch(url, { body: b }) }`)).toContain("~b -[computed]-> res");
 });
 
 // Passing a whole object to a destructured parameter splits it into every

@@ -72,8 +72,11 @@ export function functionValues(
                 next.push(call);
                 continue;
             }
-            added.push(...wire(index, returnsTo, call, reaches, reaches.length < found.length));
-            done.add(call);
+            const some = reaches.length < found.length;
+            added.push(...wire(index, returnsTo, call, reaches, some));
+            // Wired to some of its functions, the call can still be any other:
+            // its guess stays.
+            if (!some) done.add(call);
             resolved++;
         }
         if (added.length === 0) break;

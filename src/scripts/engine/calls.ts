@@ -52,9 +52,10 @@ function memberPath(node: TSESTree.Node): string | undefined {
 
 /**
  * One property of an object-literal argument (gap 26) that finds no
- * parameter: where it ends, or passes through to, holds it under its key, as
- * the whole object passed unsplit would have — `mailer.send({ to: user.email })`
- * ends with the email at `.to`, not as the call's whole argument.
+ * parameter: where it ends holds it under its key — `mailer.send({ to: user.email })`
+ * ends with the email at `.to`, not as the call's whole argument. What it
+ * passes through to gets no key: `res = fetch(url, { body })` is computed from
+ * the request, not stored under `.body` (that hid `res.json()` from a trace).
  */
 function underKey(key: string | undefined, feeds: Feed[]): Feed[] {
     if (key === undefined) return feeds;
@@ -155,7 +156,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             through.args.push({ argIndex: call.argIndex, ...(call.key !== undefined && { key: call.key }), slot });
             answers.set(call.id, [
                 { ...feedOf(slot, false), call: call.site.start },
-                ...underKey(call.key, call.fallback.map((target) => ({ ...throughUnknownCall(feedOf(target, true)), fallbackOf: call.site.start }))),
+                ...call.fallback.map((target) => ({ ...throughUnknownCall(feedOf(target, true)), fallbackOf: call.site.start })),
                 ...(call.site.discarded && call.fallback.length === 0 ? underKey(call.key, [{ ...feedOf(endFor(call.site), false), fallbackOf: call.site.start }]) : []),
             ]);
             trace("resolve", `call ${name}(arg ${call.argIndex}) -> through a value, resolved once the graph is built`);
@@ -172,7 +173,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
                 ? keyed(stored)
                 : call.site.discarded && call.fallback.length === 0 && callee?.kind !== "function" && callee?.kind !== "class"
                 ? underKey(call.key, [feedOf(endFor(call.site), false)])
-                : underKey(call.key, call.fallback.map((target) => throughUnknownCall(feedOf(target, true)))));
+                : call.fallback.map((target) => throughUnknownCall(feedOf(target, true))));
         trace("resolve", params
             ? `call ${name}(arg ${call.argIndex}${call.key ? `.${call.key}` : ""}) -> ${params.map((p) => p.name).join(", ") || "no parameter reads it"}`
             : `call ${name}(arg ${call.argIndex}) -> no parameter, passes through`);
@@ -267,9 +268,9 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
     };
 
     for (const { entry, fallback, slot, call, site } of deferred) {
-        entry.fallback = underKey(entry.key, site.discarded && fallback.length === 0
-            ? [feedOf(endFor(site), false)]
-            : fallback.map((target) => throughUnknownCall(feedOf(target, true))).flatMap(expand));
+        entry.fallback = site.discarded && fallback.length === 0
+            ? underKey(entry.key, [feedOf(endFor(site), false)])
+            : fallback.map((target) => throughUnknownCall(feedOf(target, true))).flatMap(expand);
         if (slot && call !== undefined) {
             entry.fallback = [{ ...feedOf(slot, false), call }, ...entry.fallback.map((fed) => ({ ...fed, fallbackOf: call }))];
         }
