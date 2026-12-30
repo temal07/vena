@@ -134,3 +134,62 @@ test("jsx: a createElement that isn't react's is an ordinary call", async () => 
     expect(found).toContain("send.ts:opts@2");
     expect(found).not.toContain("tpl.tsx:showSender@1");
 });
+
+const CARDS = lines(
+    "export function Card(props: { title: string; children: unknown }) {",   // 1
+    "  const t = props.title;",                                              // 2
+    "  const body = props.children;",                                        // 3
+    "  return [t, body];",                                                   // 4
+    "}",
+    "export function Box({ children }: { children: unknown }) {",            // 6
+    "  const inner = children;",                                             // 7
+    "  return inner;",                                                       // 8
+    "}",
+);
+
+test("jsx: createElement's children past the props land in props.children, as in JSX", async () => {
+    const found = await reachIn({
+        "tpl.ts": CARDS,
+        "send.ts": lines(
+            "import { createElement } from 'react';",                       // 1
+            "import { Card } from './tpl';",                                 // 2
+            "export function page(bio: string) {",                           // 3
+            "  return createElement(Card, { title: 'x' }, bio);",            // 4
+            "}",
+        ),
+    }, "send.ts:3:bio");
+    expect(found).toContain("tpl.ts:body@3");
+    expect(found).not.toContain("tpl.ts:t@2");
+});
+
+test("jsx: with null props, several children still reach a destructured children", async () => {
+    const found = await reachIn({
+        "tpl.ts": CARDS,
+        "send.ts": lines(
+            "import * as React from 'react';",                               // 1
+            "import { Box } from './tpl';",                                  // 2
+            "export function page(bio: string) {",                           // 3
+            "  return React.createElement(Box, null, 'hi', bio);",           // 4
+            "}",
+        ),
+    }, "send.ts:3:bio");
+    expect(found).toContain("tpl.ts:inner@7");
+});
+
+test("jsx: with props from a variable, its fields and the children both reach the component", async () => {
+    const files = {
+        "tpl.ts": CARDS,
+        "send.ts": lines(
+            "import { createElement } from 'react';",                       // 1
+            "import { Card } from './tpl';",                                 // 2
+            "export function page(bio: string, opts: { title: string }) {",  // 3
+            "  return createElement(Card, opts, bio);",                      // 4
+            "}",
+        ),
+    };
+    const fromBio = await reachIn(files, "send.ts:3:bio");
+    expect(fromBio).toContain("tpl.ts:body@3");
+    expect(fromBio).not.toContain("tpl.ts:t@2");
+    const fromOpts = await reachIn(files, "send.ts:3:opts");
+    expect(fromOpts).toContain("tpl.ts:t@2");
+});

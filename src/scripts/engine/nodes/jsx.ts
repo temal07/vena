@@ -110,23 +110,54 @@ export function visitJsxElement(node: TSESTree.JSXElement, results: Results, sta
 }
 
 /**
- * `createElement(C, props)` is what `<C {...props} />` compiles to, written
- * out: walked as `C(props)`. Only TypeScript's default JSX factory counts —
+ * `createElement(C, props, ...children)` is what `<C {...props}>{children}</C>`
+ * compiles to, written out: walked as `C({ ...props, children })`, so the
+ * children land in `props.children` as they do in JSX — one child as itself,
+ * several as an array. Only TypeScript's default JSX factory counts —
  * `createElement` from "react", or `React.createElement` — the function the
  * compiler itself turns JSX into; a project's own `jsxFactory` setting isn't
  * read yet. A tag name (`createElement("div")`) calls nothing, and a package
- * component is skipped as in JSX. Children past the props keep the walk
- * they had: to wherever the call's value goes.
+ * component is skipped as in JSX.
  */
 export function visitFactoryCall(node: TSESTree.CallExpression, results: Results, stack: Scope[]): boolean {
     const [component, props, ...children] = node.arguments;
     if (!component || !isJsxFactory(node.callee, stack)) return false;
     if (component.type !== "Identifier" && component.type !== "MemberExpression") return false;
     if (fromPackage(component, stack)) return false;
-    const call = { type: "CallExpression", callee: component, optional: false, arguments: props ? [props] : [], range: node.range, loc: node.loc };
+    const call = { type: "CallExpression", callee: component, optional: false, arguments: propsWithChildren(node, props, children), range: node.range, loc: node.loc };
     walkVariables(call as unknown as TSESTree.CallExpression, results, stack);
-    for (const child of children) walkVariables(child, results, stack);
     return true;
+}
+
+/**
+ * The one props argument C is called with. Without children it is the props
+ * argument as written. With children it is an object of the props' own
+ * fields plus `children`: a literal's properties are taken as they are, any
+ * other value is spread into it (what React itself does with it), and `null`
+ * or `undefined` adds no fields. A spread in the props' place
+ * (`createElement(C, ...args)`) hides which argument is which, so it is
+ * passed on as written and the children with it.
+ */
+function propsWithChildren(node: TSESTree.CallExpression, props: TSESTree.CallExpressionArgument | undefined, children: TSESTree.CallExpressionArgument[]): Synthetic[] {
+    const asIs = [props, ...children].filter((a) => a !== undefined) as unknown as Synthetic[];
+    if (children.length === 0 || !props || props.type === "SpreadElement") return asIs;
+    const at = (from: TSESTree.Node, to: TSESTree.Node) =>
+        ({ range: [from.range[0], to.range[1]], loc: { start: from.loc.start, end: to.loc.end } });
+    const empty = (props.type === "Literal" && props.value === null) ||
+        (props.type === "Identifier" && props.name === "undefined");
+    const fields: Synthetic[] = props.type === "ObjectExpression"
+        ? [...props.properties] as unknown as Synthetic[]
+        : empty ? [] : [{ type: "SpreadElement", argument: props, ...at(props, props) }];
+    const first = children[0]!, last = children[children.length - 1]!;
+    // A spread child (`...kids`) is an array of children either way.
+    const value = children.length === 1 && first.type !== "SpreadElement"
+        ? first
+        : { type: "ArrayExpression", elements: children, ...at(first, last) };
+    fields.push({
+        type: "Property", key: { type: "Identifier", name: "children", ...at(first, last) }, value, computed: false,
+        kind: "init", method: false, shorthand: false, ...at(first, last),
+    });
+    return [{ type: "ObjectExpression", properties: fields, ...at(props, last) }];
 }
 
 function isJsxFactory(callee: TSESTree.Node, stack: Scope[]): boolean {
