@@ -52,6 +52,16 @@ test("conditions read the way a person says them", () => {
     expect(readableCondition("files.has(c)")).toBe("files.has(c)");
 });
 
+// Vena on its own code showed `if (!holder || !index.byId.has(id)) continue;`
+// as "only if holder || !index.byId.has(id)": the first `!` was taken as the
+// whole test's, so the `||` that follows was read as not negated.
+test("a `!` on the first operand alone is not dropped as the whole test's", () => {
+    expect(readableCondition("not !holder || !index.byId.has(id)")).toBe("not (!holder || !index.byId.has(id))");
+    expect(readableCondition("not !a && b")).toBe("not (!a && b)");
+    expect(readableCondition("not !xs.some((x) => x === 1)")).toBe("xs.some((x) => x === 1)");
+    expect(readableCondition("not !(a || b)")).toBe("a || b");
+});
+
 test("test files are recognised by name and folder", () => {
     expect(isTestFile("/p/src/a.test.ts")).toBe(true);
     expect(isTestFile("/p/src/tests/a.ts")).toBe(true);
