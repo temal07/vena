@@ -12,7 +12,7 @@
  * That guess is dropped for a call that found its functions. Slots never
  * reach the finished graph.
  */
-import { argLanding, argTargets, SLOT_BASE } from "../engine";
+import { argLanding, argTargets, SLOT_BASE, strongerShape } from "../engine";
 import { indexGraph } from "../query/graph";
 import { traverse } from "../query/traverse";
 import type { Binding, Graph, GraphEdge, GraphNode, Occurrence, ValueCall } from "../types";
@@ -34,6 +34,7 @@ export function functionValues(
     calls: ValueCall[],
     realOf: (holder: Binding) => Binding | undefined,
 ): { resolved: number; unresolved: number } {
+    const calledFrom = calleeEdges(graph, calls, realOf);
     let pending = calls;
     let resolved = 0;
     const done = new Set<ValueCall>();
@@ -88,9 +89,53 @@ export function functionValues(
     });
     graph.nodes = graph.nodes.filter((n) => !slots.has(n.id));
     for (const node of graph.nodes) {
-        if (node.returns) node.returns = node.returns.filter((r) => !slots.has(idOf(r)));
+        if (!node.returns) continue;
+        // `return this.cb(x)`: the function hands back what calling cb gives,
+        // so cb is returned at that call, as `return cb(x)` returns cb.
+        node.returns = node.returns.flatMap((r) => {
+            if (!slots.has(idOf(r))) return [r];
+            const holder = calledFrom.get(idOf(r));
+            return holder ? [{ ...r, name: holder.name, file: holder.file, start: holder.start }] : [];
+        });
     }
     return { resolved, unresolved: calls.length - resolved };
+}
+
+/**
+ * What a call through a value gives back depends on which function the value
+ * held, so the value is a source of the result: `this.getPath(req)` is
+ * computed by whatever was stored in `getPath`, and a trace back from the
+ * result has to reach where that was set. `f(x)` with `f` a parameter gets
+ * this from the use of `f` at the call; a field, or a property of an object,
+ * is no use of that kind, and its call left only a slot. So each holder gets
+ * the slot's edges as its own, marked as the call's result, found or not.
+ * Added before the functions are looked for, so a result passed straight to
+ * another call through a value (`c.json(this.render(x))`) is wired into that
+ * call's parameters with the rest of its argument.
+ *
+ * Only when the holder is the value called (`this.cb`, an instance's field):
+ * in `h.fn(x)`, `s.lastIndexOf(c)`, h and s are the call's receiver, whose
+ * read already says what reaches the result — something computed from it, or
+ * nothing at all. Returns: the holder of each result slot, for
+ * `return this.cb(x)`.
+ */
+function calleeEdges(graph: Graph, calls: ValueCall[], realOf: (holder: Binding) => Binding | undefined): Map<string, Binding> {
+    const index = indexGraph(graph);
+    const holders = new Map<string, Binding>();
+    const added: GraphEdge[] = [];
+    for (const call of calls) {
+        if (!call.result || call.path.length > 0 || call.open) continue;
+        const holder = call.holder.kind === "import" ? realOf(call.holder) : call.holder;
+        if (!holder || !index.byId.has(idOf(holder))) continue;
+        holders.set(idOf(call.result), holder);
+        for (const edge of index.outgoing.get(idOf(call.result)) ?? []) {
+            // Stored under a key or computed further on, it still is.
+            const occurrences = edge.occurrences.map((o): Occurrence => ({ ...o, resultOf: call.call, shape: strongerShape(o.shape, "result") }));
+            added.push({ source: idOf(holder), target: edge.target, occurrences, ...(edge.inferred && { inferred: true }) });
+        }
+    }
+    merge(graph, added);
+    return holders;
 }
 
 /**

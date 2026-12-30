@@ -133,3 +133,35 @@ test("function values: a callback stored in an imported object, called through i
     await done();
     expect(steps.map((s) => `${s.node.name}@${s.node.line}`)).toContain("out@3");
 });
+
+// What a call through a value gives back depends on which function the value
+// held. `f(x)` with `f` a parameter linked f to the result; `this.getPath(req)`
+// linked nothing, so a trace back from Hono's `path` reached getPath's
+// functions but never the option they were chosen from.
+test("callee provenance: the result of a call through a field comes from the field too", async () => {
+    const src = lines(
+        "function getPath(r: string) { return r }",                                                // 1
+        "type Opts = { getPath?: (r: string) => string }",                                         // 2
+        "class App {",                                                                             // 3
+        "  getPath: (r: string) => string",                                                        // 4
+        "  constructor(options: Opts) { this.getPath = options.getPath ?? getPath }",              // 5
+        "  run(req: string) { const path = this.getPath(req); return path }",                      // 6
+        "  pass(req: string) { return this.getPath(req) }",                                        // 7
+        "}",
+        "export function use(app: App) { const p = app.pass('x') }",                               // 9
+    );
+    const back = await reach(src, "m.ts:6:path", "backward");
+    expect(back).toEqual(expect.arrayContaining(["getPath@4", "options@5"]));
+    // Handed straight back: the caller's result comes from the field as well.
+    expect(await reach(src, "m.ts:9:p", "backward")).toEqual(expect.arrayContaining(["getPath@4", "options@5"]));
+    // And forward: the option reaches the result it chose.
+    expect(await reach(src, "m.ts:5:options", "forward")).toContain("path@6");
+});
+
+test("callee provenance: a field called with no function found still feeds the result", async () => {
+    const src = lines(
+        "type Opts = { cb: (r: string) => string }",                                               // 1
+        "class S { cb: (r: string) => string; constructor(o: Opts) { this.cb = o.cb } go(v: string) { const r = this.cb(v) } }", // 2
+    );
+    expect(await reach(src, "m.ts:2:r", "backward")).toEqual(expect.arrayContaining(["cb@2", "o@2"]));
+});
