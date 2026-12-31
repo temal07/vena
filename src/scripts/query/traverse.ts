@@ -175,6 +175,16 @@ export type TraverseOptions = {
     /** With `functionValues`: past the held properties, any property is the
      *  value (`handlers[k]`), so a function stored under one counts. */
     openEnded?: boolean;
+    /**
+     * With `functionValues` and `strict`: still take an inferred hop that
+     * comes straight from a function, held whole. That is one of our
+     * functions handed to a call we can't see into, whose result we hold
+     * (`const C = wrap(fn)`): the result may be that function, or one that
+     * calls it, so it is a candidate — a guess, and its step says so
+     * (`inferred`). Only that last hop: a function reached through
+     * inferred hops before it would be a guess built on a guess.
+     */
+    passedThrough?: boolean;
 };
 
 export function traverse(
@@ -291,6 +301,16 @@ export function traverse(
          * property it is under, and the property it is under after. Grouped,
          * since one edge's occurrences can disagree.
          */
+        /** `passedThrough`'s hop: inferred, straight from a function, ours whole.
+         *  Gap 18 marks what an unknown call makes of its arguments computed,
+         *  since mostly it is something new; here it is the guess that it isn't.
+         *  Not for a function that went in or came out only in part (`piece`):
+         *  `withConfig({ check: fn })` doesn't return `check`, nor is `a` of
+         *  `const { a } = api(fn)` the `fn`. */
+        const passedOn = (edge: GraphEdge): boolean =>
+            options.passedThrough === true && strict && functionValues && direction === "backward" && held.length === 0 &&
+            edge.inferred === true && index.byId.get(edge.source)?.kind === "function";
+
         const byProperty = (edge: GraphEdge): { edge: GraphEdge; held: Path }[] => {
             const groups = new Map<string, { held: Path; occurrences: Occurrence[] }>();
             for (const o of edge.occurrences) {
@@ -310,10 +330,17 @@ export function traverse(
                         // Stored under a property: ours is inside it.
                         if (rest !== undefined) next = o.into !== undefined ? wrapped(intoOf(o), rest) : rest;
                     }
-                } else if (functionValues && (o.shape === "computed" || (o.into !== undefined && held.length === 0 && !options.openEnded))) {
+                } else if (functionValues && (o.resultOf !== undefined || o.shape === "result") && index.byId.get(edge.source)?.kind !== "function") {
+                    // What a call through a value gives back (`new schema.make()`,
+                    // `h.fn(x)`) is not that value: its functions, once found,
+                    // bring their own results here (function-values.ts).
+                    continue;
+                } else if (functionValues && (o.shape === "computed" || (o.into !== undefined && held.length === 0 && !options.openEnded)) &&
+                    !(passedOn(edge) && o.into === undefined && o.from === undefined && !o.piece)) {
                     // Looking for the function the value is: something
                     // computed isn't one passed along, and a function stored
-                    // in an object is a part of it, not the object.
+                    // in an object is a part of it, not the object — except
+                    // a function's own guessed hop (`passedThrough`).
                     continue;
                 } else {
                     // Stored under a property: where ours came from only if it
@@ -351,9 +378,9 @@ export function traverse(
         };
 
         const followOne = (edge: GraphEdge, nextContext: Context, nextHeld: Path) => {
-            if (strict && edge.inferred) return;
             const next = index.byId.get(direction === "forward" ? edge.target : edge.source);
             if (!next) return;
+            if (strict && edge.inferred && !(passedOn(edge) && nextHeld.length === 0)) return;
             const at = edge.occurrences[0];
             // What arrives by this hop — the value itself unlabelled.
             const shaped = `${arrow}${tagsOf(edge)}`;

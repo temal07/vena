@@ -266,6 +266,10 @@ export interface Use {
         /** The pass-through guess for a call made through a value, starting at
          *  this offset: dropped once the functions it calls are found. */
         fallbackOf?: number;
+        /** Passed through a call we can't see into only in part (calls.ts
+         *  `pieceOf`): `f({ k: fn })`, `const { a } = f(fn)`. What arrives is
+         *  then no guess at being the value itself (function-values.ts). */
+        piece?: true;
         /** `contained`: every property it is under, outermost first, when
          *  that's more than one (`{ top: { mid: x } }` gives `top.mid`). A
          *  last `*` says a computed key follows: somewhere under the rest. */
@@ -582,6 +586,8 @@ export type Occurrence = {
     intoPath?: string;
     /** Analyse only; see `Use.feeds`. */
     fallbackOf?: number;
+    /** Analyse only; see `Use.feeds`. */
+    piece?: true;
     /** The target receives this property of the source. */
     from?: string;
     /** Every property it receives, when more than one; see `Use.feeds`. */

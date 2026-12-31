@@ -516,9 +516,10 @@ export function carryLanding<T extends { into?: string; intoPath?: string; from?
 }
 
 /** What comes out of a call Vena can't see is its result, computed from
- *  what went in — never the value itself. */
-export function throughUnknownCall(fed: Feed): Feed {
-    return { ...fed, shape: "computed" };
+ *  what went in — never the value itself. `piece`: only part of it is
+ *  passed on, so not even a guess at the value itself (`Use.feeds`). */
+export function throughUnknownCall(fed: Feed, piece = false): Feed {
+    return { ...fed, shape: "computed", ...(piece && { piece: true as const }) };
 }
 
 /** A parameter feed with how the argument arrives there (argLanding). */

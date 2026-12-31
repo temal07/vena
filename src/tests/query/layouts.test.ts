@@ -49,6 +49,10 @@ test("conditions read the way a person says them", () => {
     expect(readableCondition("not a !== b")).toBe("a === b");
     expect(readableCondition("not (x === 1)")).toBe("x !== 1");
     expect(readableCondition("not a && b")).toBe("not (a && b)");
+    // The `!` is only the first operand's: the whole test is negated.
+    expect(readableCondition("not !a.b || c === 0")).toBe("not (!a.b || c === 0)");
+    expect(readableCondition("not !(a || b)")).toBe("a || b");
+    expect(readableCondition("not !f(a, b)")).toBe("f(a, b)");
     expect(readableCondition("files.has(c)")).toBe("files.has(c)");
 });
 
