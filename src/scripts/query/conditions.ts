@@ -15,12 +15,29 @@ function unwrap(text: string): string {
     return text.slice(1, -1);
 }
 
+/** `a || b`, `a ? b : c`, `a === b`: an operator outside every bracket and
+ *  string, so a `!` written before `a` negates a alone. */
+function joinsAtTop(text: string): boolean {
+    let depth = 0;
+    let quote: string | undefined;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i]!;
+        if (quote) { if (ch === "\\") i++; else if (ch === quote) quote = undefined; continue; }
+        if (ch === "'" || ch === '"' || ch === "`") quote = ch;
+        else if (ch === "(" || ch === "[" || ch === "{") depth++;
+        else if (ch === ")" || ch === "]" || ch === "}") depth--;
+        else if (depth === 0 && /^(\|\||&&|\?\?|\?(?!\.)|===?|!==?|<|>|\s(instanceof|in)\s)/.test(text.slice(i))) return true;
+    }
+    return false;
+}
+
 /** A condition the way a reader says it: `not !x` is `x`, and `not a === b`
  *  needs brackets to mean what it says. */
 export function readableCondition(cond: string): string {
     if (!cond.startsWith("not ")) return cond;
     const test = unwrap(cond.slice(4));
-    if (/^!(?!=)/.test(test)) return unwrap(test.slice(1));
+    // Only a `!` over the whole test: in `!a || !b` it is a's alone.
+    if (/^!(?!=)/.test(test) && !joinsAtTop(test.slice(1))) return unwrap(test.slice(1));
     // `not a !== b` is `a === b`, when the comparison is the whole test.
     const flip: Record<string, string> = { "===": "!==", "!==": "===", "==": "!=", "!=": "==" };
     const compare = test.match(/^([^&|?=!<>]+?)\s*(===|!==|==|!=)\s*([^&|?=!<>]+)$/);

@@ -3,7 +3,7 @@
  * type they were declared as.
  */
 import { expect, test } from 'bun:test';
-import { crossFileEdges, CTX, feedsWithMarks } from './helpers';
+import { conditionsOf, crossFileEdges, CTX, feedsWithKeys, feedsWithMarks } from './helpers';
 
 // ==== Gap 26: destructured parameters ====
 
@@ -32,6 +32,31 @@ test("gap 26: a parameter after a destructured one gets its own argument", () =>
         `function f({ a, b }, after) { return after } const o = {}; const z = 1; f(o, z);`);
     expect(edges).toContain("z -> after");
     expect(edges).not.toContain("z -> b");
+});
+
+// `f(c && { k: v })` passes the object literal or nothing: conditional, not
+// computed. It was walked as one computed whole, so a destructured `{ k, z }`
+// got v under both names, and a plain parameter lost which key v was under.
+test("an object literal passed through &&, ?:, a spread or a cast keeps its keys", () => {
+    for (const arg of ["c && { k: v, z: 1 }", "c ? { k: v, z: 1 } : undefined", "{ ...(c && { k: v }), z: 1 }", "{ k: v, z: 1 } as Opts", "u || { k: v, z: 1 }"]) {
+        const edges = feedsWithMarks(`type Opts = {}; function f({ k, z }) { return k } function g(c, u, v) { f(${arg}) }`);
+        expect(edges).toContain("v -> k");
+        expect(edges).not.toContain("v -> z");
+    }
+    // A plain parameter gets v at `.k`; the piece keeps the condition it is
+    // passed under, and the test is a check on the whole argument.
+    const spread = `function f(o) {} function g(c, v) { f({ ...(c && { k: v }), z: 1 }) }`;
+    expect(feedsWithKeys(spread)).toEqual(["c -[computed]-> o", "v -[contained .k]-> o"]);
+    expect(conditionsOf(spread)).toEqual(["v@1: c"]);
+});
+
+// A piece that finds no parameter ended at the call as its whole argument:
+// `mailer.send({ to: user.email })` lost that the email went in at `.to`.
+test("a property of an object-literal argument ends at a call we can't see into under its key", () => {
+    expect(feedsWithKeys(`function g(mailer, user) { mailer.send({ to: user.email }) }`)).toContain("user -[contained .to]-> mailer.send()");
+    expect(feedsWithKeys(`function g(mailer, user, c) { mailer.send(c && { to: user }) }`)).toContain("user -[contained .to]-> mailer.send()");
+    // Passed through to the result, it is computed from the call, under no key.
+    expect(feedsWithKeys(`async function g(url, b) { const res = await fetch(url, { body: b }) }`)).toContain("~b -[computed]-> res");
 });
 
 // Passing a whole object to a destructured parameter splits it into every
@@ -93,6 +118,19 @@ test("context types: a function returned where a function type is declared takes
         .toContain("raw -> r");
     expect(feedsWithMarks(`${CTX} type Handler = (c: Ctx) => any; const mw = (): Handler => async (c) => { const r = c.req.raw; return r };`))
         .toContain("raw -> r");
+});
+
+// Hono's compose() says what it returns with the function type written out,
+// `((context: Context, next?: Next) => Promise<Context>)`, not a name. Its
+// returned arrow's `context` was typed by nothing, so `context.error = err`
+// landed on the parameter and never on Context's `error` field.
+test("context types: a function type written out gives its parameter types too", () => {
+    expect(feedsWithMarks(`${CTX} const mw = (): ((c: Ctx, n?: number) => any) => { return async (c, n) => { const r = c.req.raw; return r } };`))
+        .toContain("raw -> r");
+    expect(feedsWithMarks(`${CTX} const h: ((c: Ctx) => any) | undefined = (c) => { const r = c.req.raw; return r };`))
+        .toContain("raw -> r");
+    expect(feedsWithMarks(`class Ctx { error = undefined } function compose(): (c: Ctx) => void { return (c) => { try {} catch (err) { c.error = err } } }`))
+        .toContain("err -> error");
 });
 
 test("context types: a parameter's own annotation wins", () => {

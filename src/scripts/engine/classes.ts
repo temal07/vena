@@ -4,7 +4,7 @@
  */
 import { pathOfKeys } from "./paths";
 import { BUILTIN_METHODS, KNOWN_GLOBALS } from "../globals";
-import type { Binding, ForeignReceiver, Results, Scope } from "../types";
+import type { Binding, ForeignReceiver, FunctionType, Results, Scope } from "../types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { isAbsolute } from "path";
 import { lookup, makeBinding, placeholder } from "./scope";
@@ -182,6 +182,23 @@ export function typeNameOf(type: TSESTree.Node | undefined | null): string | und
     return undefined;
 }
 
+/**
+ * The function type an annotation declares: an alias's name (`H`), or the
+ * type itself when it is written out — `((c: Context) => R)`, also with
+ * `| undefined` beside it. Either says what an unannotated parameter of the
+ * function declared with it is.
+ */
+export function functionTypeIn(type: TSESTree.Node | undefined | null): FunctionType | undefined {
+    if (!type) return undefined;
+    if (type.type === "TSTypeAnnotation") return functionTypeIn(type.typeAnnotation);
+    if (type.type === "TSFunctionType") return type;
+    if (type.type === "TSUnionType") {
+        const rest = type.types.filter((t) => t.type !== "TSNullKeyword" && t.type !== "TSUndefinedKeyword");
+        if (rest.length === 1) return functionTypeIn(rest[0]);
+    }
+    return typeNameOf(type);
+}
+
 /** The class `new C(...)` makes, by name. */
 export function newedClassOf(expr: TSESTree.Node | null | undefined): string | undefined {
     if (expr?.type === "NewExpression" && expr.callee.type === "Identifier") return expr.callee.name;
@@ -274,8 +291,11 @@ function importsOurs(binding: Binding): boolean {
 
 /** What a type name names: a class of this file, an imported one (decided once
  *  the import links), or — for an interface, an alias, nothing — no class. */
-function refOfTypeName(name: string, types = false): ReceiverRef | undefined {
-    const found = state.fileScope ? lookup(name, [state.fileScope]) : undefined;
+function refOfTypeName(name: string, types = false, chain?: Scope[]): ReceiverRef | undefined {
+    // A class declared inside a function (`class C {}; new C(x).v`) is in
+    // scope where it is read; any other is the file's.
+    const near = chain ? lookup(name, chain) : undefined;
+    const found = near?.kind === "class" ? near : state.fileScope ? lookup(name, [state.fileScope]) : undefined;
     if (found?.kind === "class") return { cls: found.start };
     if (found && importsOurs(found)) return { foreign: { kind: "typeImport", imp: found, path: [] } };
     if (types && found?.kind === "type") return { localType: found };
@@ -311,7 +331,7 @@ function refOfExpr(expr: TSESTree.Node, chain: Scope[], thisCls: number | null, 
             const found = lookup(expr.name, chain);
             if (!found) return undefined;
             if (importsOurs(found)) return { foreign: { kind: "valueImport", imp: found, path: [] } };
-            if (found.typeName) return refOfTypeName(found.typeName, types);
+            if (found.typeName) return refOfTypeName(found.typeName, types, chain);
             return found.contextType ? refOfContextType(found.contextType) : undefined;
         }
         case "MemberExpression": {

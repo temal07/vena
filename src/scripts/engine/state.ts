@@ -2,7 +2,7 @@
  * Everything the walker remembers while it walks one file, and the shapes of
  * the work it leaves pending until the file is done.
  */
-import type { Binding, ForeignReceiver, ParamSlot, Scope, Use } from "../types";
+import type { Binding, ForeignReceiver, FunctionType, ParamSlot, Scope, Use } from "../types";
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import { dirname, resolve } from "path";
 import type { TraceEvent } from "./trace-hook";
@@ -126,7 +126,7 @@ export type EngineState = {
     pendingForeignWrites: { receiver: ForeignReceiver; member?: string; id: number; fallback: Binding[]; fallbackInferred: boolean; plain?: Feed }[];
     /** Functions declared as a function type — `const h: H = (c) => …`,
      *  `return (c) => …` from a function returning `H` — and that type's name. */
-    functionTypeOf: WeakMap<TSESTree.Node, string>;
+    functionTypeOf: WeakMap<TSESTree.Node, FunctionType>;
     /** The file's outermost scope, where class names and imports live. */
     fileScope: Scope | null;
     /** Every field node of the file, keyed `${class}:${name}` — filled by resolveFields. */
@@ -201,7 +201,7 @@ export const state: EngineState = {
     memberReads: [],
     memberWrites: [],
     pendingForeignWrites: [],
-    functionTypeOf: new WeakMap<TSESTree.Node, string>(),
+    functionTypeOf: new WeakMap<TSESTree.Node, FunctionType>(),
     fileScope: null,
     resolvedFields: new Map<string, Binding>(),
     chainCache: null,
