@@ -103,3 +103,23 @@ test("wrapped: a part of the wrapper's result is no guess at the function either
     // Awaited, it is still the whole result.
     expect(found).toContain("m.ts:three@4");
 });
+
+test("wrapped: a property of a value kept in a Map is still only that property", async () => {
+    // `seen.get(k).run`: what was stored with `seen.set(k, made)` is the
+    // element, and `.run` is a property of it, not the element itself. Losing
+    // that made `.run` look like a call of `made`, the wrapper's whole result.
+    const src = lines(
+        "import { lazy } from 'some-lib';",                                                         // 1
+        "type S = { run(v: string): void };",                                                       // 2
+        "function convert(key: string, seen: Map<string, S>): S {",                                // 3
+        "  const done = seen.get(key);",                                                            // 4
+        "  if (done) return done;",                                                                 // 5
+        "  const made = lazy((v: string) => { const inside = v });",                                // 6
+        "  seen.set(key, made);",                                                                   // 7
+        "  return convert(key, seen);",                                                             // 8
+        "}",
+        "const schema = convert('a', new Map());",                                                  // 10
+        "export function go(s: string) { schema.run(s) }",                                          // 11
+    );
+    expect(await reachIn({ "m.ts": src }, "m.ts:11:s")).not.toContain("m.ts:inside@6");
+});
