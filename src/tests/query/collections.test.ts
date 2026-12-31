@@ -143,3 +143,19 @@ test("objects: putting one property of an object into a literal carries only tha
     expect(from).toContain("o3@4");
     for (const name of ["o1@3", "o2@3"]) expect(from).not.toContain(name);
 });
+
+test("collections: a loop over a copy or reversal of a list still takes one element of it", async () => {
+    const src = lines(
+        "declare function src(): string",                                                             // 1
+        "let subs: { callback: (e: string) => void }[] = [];",                                        // 2
+        "export function add() { subs.push({ callback: (e) => { const got = e } }) }",                 // 3
+        "export function fire() {",                                                                   // 4
+        "  const secret = src();",                                                                    // 5
+        "  for (const s of [...subs].reverse()) s.callback(secret);",                                 // 6
+        "  for (const t of subs.slice()) { const one = t }",                                          // 7
+        "}",
+    );
+    expect(await reach(src, "m.ts:5:secret", "forward", true)).toContain("got@3");
+    // An element, not the list: `.callback` of t is what was pushed, not more.
+    expect(await reach(src, "m.ts:7:one", "backward")).toContain("subs@2");
+});
