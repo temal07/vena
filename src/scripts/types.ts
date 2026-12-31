@@ -94,11 +94,11 @@ export type Kind = "function" |
  * (`title.trim()`, `a + 1`, a template string). Listed from weakest to
  * strongest; nested changes keep the strongest.
  */
+export type FlowShape = "same" | "part" | "contained" | "result" | "computed";
+
 /** A function type as declared: an alias's name (`H`), or the type written
  *  out (`(c: Ctx) => R`). See `functionTypeOf` in engine/state.ts. */
 export type FunctionType = string | TSESTree.TSFunctionType;
-
-export type FlowShape = "same" | "part" | "contained" | "result" | "computed";
 
 export type ParamSlot = {
     names: Binding[];

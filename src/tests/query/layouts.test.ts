@@ -60,6 +60,10 @@ test("a `!` on the first operand alone is not dropped as the whole test's", () =
     expect(readableCondition("not !a && b")).toBe("not (!a && b)");
     expect(readableCondition("not !xs.some((x) => x === 1)")).toBe("xs.some((x) => x === 1)");
     expect(readableCondition("not !(a || b)")).toBe("a || b");
+    // An operator inside a string, or the `?` of `?.`, joins nothing.
+    expect(readableCondition('not !s.includes("a || b")')).toBe('s.includes("a || b")');
+    expect(readableCondition("not !a?.b")).toBe("a?.b");
+    expect(readableCondition("not !a ? b : c")).toBe("not (!a ? b : c)");
 });
 
 test("test files are recognised by name and folder", () => {
