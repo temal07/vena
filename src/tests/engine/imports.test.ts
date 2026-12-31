@@ -98,10 +98,10 @@ test("arguments to an imported function map by position", async () => {
 // The design's safety property: an unresolved placeholder keeps its negative
 // start, which can't match any node id, so step 4's existing guard drops it.
 // Getting this wrong produces no edge — never a wrong one.
-test("an import that resolves to nothing produces no edge and no crash", async () => {
+test("an import that resolves to nothing ends its argument at the call, no crash", async () => {
     expect(await crossFileEdges({
         "main.ts": `import { greet } from "./nowhere"; const who = "ada"; greet(who);`,
-    })).toEqual([]);
+    })).toEqual(["who -> greet()"]);
 });
 
 test("an argument with no matching parameter is dropped, not misrouted", async () => {
@@ -163,4 +163,22 @@ test("two imported functions keep their arguments separate", async () => {
         "util.ts": `export function f(a) { return a }\nexport function g(b) { return b }`,
         "main.ts": `import { f, g } from "./util"; const s = 1; const t = 2; f(s); g(t);`,
     })).toEqual(["s -> a", "t -> b"]);
+});
+
+// A barrel that republishes a dependency's name has no declaration of ours
+// behind it, and that is not a miss. Counting it as one made the unlinked
+// number climb whenever more imports were resolved into the project: on
+// Documenso, resolving workspace packages added ~200 "misses" that were all
+// `export { Button } from "react-email"` and the like.
+test("a name a barrel forwards from a package is external, not unlinked", async () => {
+    const dir = await fixtureDir({
+        "components.ts": `export { Button } from "react-email"; export * from "@prisma/client";`,
+        "main.ts": `import { Button, User } from "./components"; const a = Button; const b = User;`,
+    });
+    const { unlinkedImports, imports } = await analyse(dir);
+
+    expect(unlinkedImports).toBe(0);
+    expect(imports.external).toBe(2);
+
+    await rm(dir, { recursive: true, force: true });
 });

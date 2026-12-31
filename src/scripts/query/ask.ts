@@ -762,7 +762,7 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
         for (const line of prepared.lines) if (call.test(bareCode(line.code))) sites.set(`${line.file}:${line.line}`, line);
         const callees = found.filter((start) => start.node?.name === name);
         for (const file of new Set(callees.map((start) => start.file))) {
-            (sourceOf(file) ?? []).forEach((text, i) => {
+            (sourceOf(graph, file) ?? []).forEach((text, i) => {
                 if (call.test(bareCode(text))) sites.set(`${file}:${i + 1}`, { file, line: i + 1 });
             });
         }
@@ -802,7 +802,7 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
         const placesIn = new Map<string, { line: number; token: string; weight: number }[]>();
         for (const file of new Set([...best.map((start) => start.file), ...namedFiles])) {
             const at: { line: number; token: string; weight: number }[] = [];
-            (sourceOf(file) ?? []).forEach((text, i) => {
+            (sourceOf(graph, file) ?? []).forEach((text, i) => {
                 for (const mark of marks) if (mark.pattern.test(text)) at.push({ line: i + 1, token: mark.token, weight: mark.rarity });
             });
             if (at.length > 0) placesIn.set(file, at);
@@ -811,7 +811,7 @@ export function rankStarts(graph: Graph, index: GraphIndex, question: string, op
         // code on it has already counted it.
         const nearness = (file: string, line: number) => {
             let closest: { bonus: number; token: string } | undefined;
-            const own = sourceOf(file)?.[line - 1] ?? "";
+            const own = sourceOf(graph, file)?.[line - 1] ?? "";
             for (const place of placesIn.get(file) ?? []) {
                 const distance = line - place.line;
                 if (distance <= 0 || distance > NEAR_LINES) continue;
@@ -868,21 +868,34 @@ export function startAddress(graph: Graph, start: Start): string {
     return start.node ? `${where(graph, start.node)}:${start.node.name}` : `${relative(graph.root, start.file)}:${start.line}`;
 }
 
-const sources = new Map<string, string[] | null>();
+type Sources = { read: (file: string) => string | undefined; lines: Map<string, string[] | null> };
 
-/** A file's lines, read from the project when it is there. */
-function sourceOf(file: string): string[] | null {
-    if (!sources.has(file)) {
-        try {
-            sources.set(file, readFileSync(file, "utf8").split("\n"));
-        } catch {
-            sources.set(file, null);
-        }
-    }
-    return sources.get(file)!;
+/** Each graph's own source text, so graphs in one process never mix theirs. */
+const sourcesOf = new WeakMap<Graph, Sources>();
+
+/** Reads this graph's source text through `read` instead of from the disk: a
+ *  live graph quotes the text it was built from. */
+export function readSourcesFrom(graph: Graph, read: Sources["read"]): void {
+    sourcesOf.set(graph, { read, lines: new Map() });
 }
 
-const sourceLine = (file: string, line: number): string | undefined => sourceOf(file)?.[line - 1];
+/** A file's lines, read from the project when it is there. */
+function sourceOf(graph: Graph, file: string): string[] | null {
+    let sources = sourcesOf.get(graph);
+    if (!sources) sourcesOf.set(graph, sources = { read: (path) => readFileSync(path, "utf8"), lines: new Map() });
+    let lines = sources.lines.get(file);
+    if (lines === undefined) {
+        try {
+            lines = sources.read(file)?.split("\n") ?? null;
+        } catch {
+            lines = null;
+        }
+        sources.lines.set(file, lines);
+    }
+    return lines;
+}
+
+const sourceLine = (graph: Graph, file: string, line: number): string | undefined => sourceOf(graph, file)?.[line - 1];
 
 const cut = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
 
@@ -902,7 +915,7 @@ export function formatStarts(graph: Graph, question: string, asked: Asked, optio
     const out = [`vena-trace: best matches for "${cut(question, 100)}"${of}:`];
     asked.starts.forEach((start, i) => {
         out.push(`  ${i + 1}. ${startAddress(graph, start)} [${start.node?.kind ?? "line"}] — ${start.matched.join(", ")}`);
-        const code = sourceLine(start.file, start.line)?.trim();
+        const code = sourceLine(graph, start.file, start.line)?.trim();
         if (code) out.push(`       ${cut(code, 120)}`);
         out.push(`       → vena-trace ${startAddress(graph, start)} ${rest}`);
     });

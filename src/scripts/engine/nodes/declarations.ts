@@ -3,7 +3,7 @@
  */
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import type { Results, Scope } from "../../types";
-import { newedClassOf, typeNameOf } from "../classes";
+import { functionTypeIn, newedClassOf, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf } from "../scope";
 import { ELEMENT, itemFeeds, stampedFeeds, markReturn } from "../shapes";
@@ -72,7 +72,7 @@ export function visitVariableDeclaration(node: TSESTree.VariableDeclaration, res
         // `const c = new C()` holds a C (gap 20), unless annotated otherwise.
         // `const h: H = (c) => …` — the function is an H.
         if (decl.init && (decl.init.type === "ArrowFunctionExpression" || decl.init.type === "FunctionExpression")) {
-            const declared = decl.id.type === "Identifier" ? typeNameOf(decl.id.typeAnnotation) : undefined;
+            const declared = decl.id.type === "Identifier" ? functionTypeIn(decl.id.typeAnnotation) : undefined;
             if (declared) state.functionTypeOf.set(decl.init, declared);
         }
         // `const { a, b: c } = o` — which property each name takes.

@@ -81,6 +81,8 @@ export const ELEMENT = "[]";
 const ELEMENT_READS = new Set(["at", "pop", "shift", "get", "find", "findLast"]);
 /** Methods that hand back the receiver's elements, in a collection again. */
 const SAME_ELEMENTS = new Set(["slice", "filter", "concat", "values", "entries", "reverse", "sort", "toSorted", "toReversed", "flat", "splice", "toSpliced"]);
+/** Of those, the ones whose elements are the receiver's and nothing else's. */
+const ONLY_ITS_ELEMENTS = new Set(["slice", "filter", "values", "reverse", "sort", "toSorted", "toReversed"]);
 /** Methods that only check the receiver: none of its elements come out. */
 const CHECKS = new Set(["has", "includes", "indexOf", "lastIndexOf"]);
 
@@ -161,11 +163,17 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
     // nothing but that read comes between.
     const readAlso = (i: number, key: string) => {
         const read = fromPath !== undefined ? fromPath.split(".").length : from !== undefined ? 1 : 0;
-        if (i !== top - read) return;     // something else came between
+        // Something else came between — unless only steps that keep the
+        // elements did: `for (… of [...xs].reverse())` is an element of xs.
+        if (i !== top - read && i !== keptAt) return;
         if (from === undefined) from = key;
         else fromPath = `${fromPath ?? from}.${key}`;
     };
     const takeElement = (i: number) => readAlso(i, ELEMENT);
+    // The ancestor that still holds the read's elements and nothing else:
+    // `[...xs]`, `xs.slice()`, `xs.reverse()`, as far as they go.
+    let keptAt: number | undefined;
+    const readEnd = () => top - (fromPath !== undefined ? fromPath.split(".").length : from !== undefined ? 1 : 0);
     // The ancestor being crossed; where the value landed is just above it.
     let at = top;
     const landing = (child: TSESTree.Node, final: FlowShape): Landing => {
@@ -196,10 +204,13 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
             if (path !== undefined) out.intoPath = path;
             if (unwrapped !== undefined) {
                 out.unwrapped = unwrapped;
-                // `{ k: o.id }`: taken back out, it is still `.id` of o.
+                // `{ k: o.id }`: taken back out, it is still `.id` of o —
+                // and only `.id` of o went in, not the rest of it.
                 if (unwrapped === "part" && from !== undefined) {
                     out.unwrappedFrom = from;
                     if (fromPath !== undefined) out.unwrappedFromPath = fromPath;
+                    out.from = from;
+                    if (fromPath !== undefined) out.fromPath = fromPath;
                 }
             }
             if (inner !== undefined) out.inner = inner;
@@ -253,7 +264,17 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
                         takeElement(i);
                         return landing(parent, strongerShape(shape, "part"));
                     }
-                    if (method !== undefined && SAME_ELEMENTS.has(method)) return landing(parent, strongerShape(shape, "part"));
+                    if (method !== undefined && SAME_ELEMENTS.has(method)) {
+                        // `for (… of xs.slice())`: still one element of xs each.
+                        const loop = state.ancestors[i - 2];
+                        if (ONLY_ITS_ELEMENTS.has(method) && (keptAt ?? readEnd()) === i &&
+                            loop?.type === "ForOfStatement" && loop.right === parent) {
+                            keptAt = i - 1;
+                            shape = strongerShape(shape, "part");
+                            break;
+                        }
+                        return landing(parent, strongerShape(shape, "part"));
+                    }
                     // `p.then((v) => …)`: p goes into v; what comes out is the callback's.
                     if (method === "then" && isInlineFunction(parent.arguments[0])) return { ...landing(parent, "computed"), nothing: true };
                     // `p.catch(…)`, `p.finally(…)`: p's value passes on.
@@ -304,6 +325,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
             case "TSSatisfiesExpression":
             case "TSTypeAssertion":
             case "ChainExpression":
+            // `<C a={x} />`: x is the prop, as `{ a: x }` would be (nodes/jsx.ts).
+            case "JSXExpressionContainer":
+            case "JSXAttribute":
                 pure = wasPure;
                 onObject = wasOnObject;
                 break;
@@ -343,13 +367,9 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
             // Inside an object or array. Gap 26 splits an object-literal
             // argument by property, so there the property's value lands itself.
             case "Property": {
-                const object = state.ancestors[i - 2];
-                const call = state.ancestors[i - 3];
-                const isArgPiece = object?.type === "ObjectExpression" && !parent.computed && parent.value === child &&
-                    (call?.type === "CallExpression" || call?.type === "NewExpression") &&
-                    (call.arguments as TSESTree.Node[]).includes(object);
-                if (isArgPiece) {
-                    at = i - 2;
+                const argAt = !parent.computed && parent.value === child ? argPieceAt(i - 2) : undefined;
+                if (argAt !== undefined) {
+                    at = argAt;
                     return landing(child, shape);
                 }
                 candidate = parent.value === child ? keyName(parent) : undefined;
@@ -395,6 +415,8 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
             case "ArrayExpression":
                 if (mergingArray) {
                     mergingArray = false;
+                    // `[...xs]` alone: xs's elements, nothing added.
+                    if (parent.elements.length === 1 && (keptAt ?? readEnd()) === i + 1) keptAt = i - 1;
                     break;
                 }
                 // An element: stored under its position, as an object's value is under its key.
@@ -418,6 +440,35 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
         }
     }
     return landing(state.ancestors[0]!, shape);
+}
+
+/** Casts and `!`: the object literal inside is the one passed. */
+export const ARG_WRAPPERS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion"]);
+
+/**
+ * When the object literal at `ancestors[i]` is split into argument pieces
+ * (walkArgument in nodes/functions.ts): the index of the argument itself,
+ * just below the call. The path is the one walkArgument takes — `&&`, `||`
+ * and `??`'s right side, `?:`'s branches, casts, and spreads into another
+ * object literal that is split in turn.
+ */
+function argPieceAt(i: number): number | undefined {
+    if (state.ancestors[i]?.type !== "ObjectExpression") return undefined;
+    for (let j = i; j > 0; j--) {
+        const node = state.ancestors[j]!;
+        const up = state.ancestors[j - 1]!;
+        if (up.type === "CallExpression" || up.type === "NewExpression") {
+            return (up.arguments as TSESTree.Node[]).includes(node) ? j : undefined;
+        }
+        const passes =
+            (up.type === "LogicalExpression" && up.right === node) ||
+            (up.type === "ConditionalExpression" && up.test !== node) ||
+            (ARG_WRAPPERS.has(up.type) && (up as TSESTree.TSAsExpression).expression === node) ||
+            (up.type === "ObjectExpression" && node.type === "SpreadElement") ||
+            (up.type === "SpreadElement" && up.argument === node && state.ancestors[j - 2]?.type === "ObjectExpression");
+        if (!passes) return undefined;
+    }
+    return undefined;
 }
 
 /**
@@ -485,9 +536,10 @@ export function carryLanding<T extends { into?: string; intoPath?: string; from?
 }
 
 /** What comes out of a call Vena can't see is its result, computed from
- *  what went in — never the value itself. */
-export function throughUnknownCall(fed: Feed): Feed {
-    return { ...fed, shape: "computed" };
+ *  what went in — never the value itself. `piece`: only part of it is
+ *  passed on, so not even a guess at the value itself (`Use.feeds`). */
+export function throughUnknownCall(fed: Feed, piece = false): Feed {
+    return { ...fed, shape: "computed", ...(piece && { piece: true as const }) };
 }
 
 /** A parameter feed with how the argument arrives there (argLanding). */

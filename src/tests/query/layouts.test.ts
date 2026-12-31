@@ -49,7 +49,24 @@ test("conditions read the way a person says them", () => {
     expect(readableCondition("not a !== b")).toBe("a === b");
     expect(readableCondition("not (x === 1)")).toBe("x !== 1");
     expect(readableCondition("not a && b")).toBe("not (a && b)");
+    // The `!` is only the first operand's: the whole test is negated.
+    expect(readableCondition("not !a.b || c === 0")).toBe("not (!a.b || c === 0)");
+    expect(readableCondition("not !f(a, b)")).toBe("f(a, b)");
     expect(readableCondition("files.has(c)")).toBe("files.has(c)");
+});
+
+// Vena on its own code showed `if (!holder || !index.byId.has(id)) continue;`
+// as "only if holder || !index.byId.has(id)": the first `!` was taken as the
+// whole test's, so the `||` that follows was read as not negated.
+test("a `!` on the first operand alone is not dropped as the whole test's", () => {
+    expect(readableCondition("not !holder || !index.byId.has(id)")).toBe("not (!holder || !index.byId.has(id))");
+    expect(readableCondition("not !a && b")).toBe("not (!a && b)");
+    expect(readableCondition("not !xs.some((x) => x === 1)")).toBe("xs.some((x) => x === 1)");
+    expect(readableCondition("not !(a || b)")).toBe("a || b");
+    // An operator inside a string, or the `?` of `?.`, joins nothing.
+    expect(readableCondition('not !s.includes("a || b")')).toBe('s.includes("a || b")');
+    expect(readableCondition("not !a?.b")).toBe("a?.b");
+    expect(readableCondition("not !a ? b : c")).toBe("not (!a ? b : c)");
 });
 
 test("test files are recognised by name and folder", () => {

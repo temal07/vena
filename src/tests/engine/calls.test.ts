@@ -37,10 +37,10 @@ test("gap 18: a resolved parameter is proven even inside an unresolved call", ()
     expect(marks).not.toContain("~x -> p");
 });
 
-test("gap 18: a call in statement position still feeds nothing", () => {
-    // No enclosing target means there is nothing to pass through to — this is
-    // the 46.7% bucket on Hono, and it must stay empty.
-    expect(feedsWithMarks(`const z = 1; console.log(z);`)).toEqual([]);
+test("gap 18: a call in statement position ends its argument at the call", () => {
+    // No enclosing target means there is nothing to pass through to — the
+    // 46.7% bucket on Hono. The value ends at the call instead of vanishing.
+    expect(feedsWithMarks(`const z = 1; console.log(z);`)).toEqual(["z -> console.log()"]);
 });
 
 test("gap 18: an ordinary initializer is never marked inferred", () => {

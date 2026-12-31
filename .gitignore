@@ -36,3 +36,6 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # bench: open-model runner (key and private OpenCode home)
 bench/.openrouter-key
 bench/.opencode-home/
+
+# Session notes, kept on this machine
+HANDOFF.md

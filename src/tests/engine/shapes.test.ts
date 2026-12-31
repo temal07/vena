@@ -179,8 +179,9 @@ test("reduce puts the item second; sort puts it in both", () => {
 });
 
 test("only the call's own receiver, and only an inline callback", () => {
-    // `foo(xs)` is an argument of foo, not the receiver; `g` is not written here.
-    expect(feedsWithKeys(`function f(xs, g) { xs.map(g); foo(xs).map((z) => z); }`)).toEqual([]);
+    // `foo(xs)` is an argument of foo, not the receiver; `g` is not written
+    // here, only passed into a call whose result nothing takes.
+    expect(feedsWithKeys(`function f(xs, g) { xs.map(g); foo(xs).map((z) => z); }`)).toEqual(["g -> xs.map()"]);
 });
 
 // ==== Full field path ====

@@ -13,6 +13,7 @@ import { visitFor, visitForOf, visitSwitch, visitStaticBlock, visitReturn, enter
 import { visitIdentifier, visitVariableDeclaration, visitProperty } from "./nodes/declarations";
 import { visitAssignment, visitMember } from "./nodes/expressions";
 import { enterFunction, visitCall, leaveFunction } from "./nodes/functions";
+import { visitFactoryCall, visitJsxElement } from "./nodes/jsx";
 import { visitImport, visitReExport, visitExportNamed, visitExportDefaultNew, visitExportDefault, visitExportAll } from "./nodes/modules";
 import { visitTypeDeclaration, visitEnum, skipTypeSyntax } from "./nodes/typescript";
 
@@ -106,8 +107,12 @@ function walkNode(node: TSESTree.Node, results: Results, stack: Scope[]): void {
         node.type === "FunctionExpression" ||
         node.type === "ArrowFunctionExpression"
     ) enterFunction(node, results, stack);
+    if (node.type === "CallExpression" && visitFactoryCall(node, results, stack)) return;
     if (node.type === "CallExpression" || node.type === "NewExpression") {
         if (visitCall(node, results, stack)) return;
+    }
+    if (node.type === "JSXElement") {
+        if (visitJsxElement(node, results, stack)) return;
     }
     if (node.type === "BlockStatement") enterBlock(node, results, stack);
     if (node.type === "CatchClause") {

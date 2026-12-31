@@ -61,3 +61,8 @@ export function isProjectSource(relativePath: string): boolean {
 export function allowsJsx(path: string): boolean {
     return !path.endsWith(".ts");
 }
+
+/** A test file: `*.test.ts`, `*.spec.ts`, or anything under a tests folder. */
+export function isTestFile(file: string): boolean {
+    return /(^|\/)(tests?|__tests__)\//.test(file) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(file);
+}

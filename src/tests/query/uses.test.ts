@@ -25,10 +25,12 @@ test("the design example: checked, a field read, passed, changed — and the flo
     await done();
     expect(lines).toEqual([
         "res [param] (a.ts:1)",
-        "    uses: checked (3) · .status passed to expect (4) · changed .headers (5)",
+        "    uses: checked (3) · changed .headers (5)",
         "  -> [part .body] via `const body = res.body;` body [variable] (a.ts:2)",
         '      uses: .title compared === "x" (6)',
         "    -> returned by f [function] (a.ts:1) — returned at line 6",
+        // Passed to a call nothing takes the result of: where it ends.
+        "  -> [part .status] via `expect(res.status);` expect() [call] (a.ts:4)",
     ]);
 });
 

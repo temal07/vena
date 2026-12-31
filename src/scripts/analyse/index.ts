@@ -8,15 +8,17 @@ import { parse } from "@typescript-eslint/typescript-estree";
 import { Glob } from "bun";
 import type { Binding, ForeignReceiver, Graph, GraphEdge, GraphNode, Guard, Occurrence, Results, Use } from "../types";
 import { DATA_GLOBALS } from "../globals";
-import { dirname, isAbsolute, join, resolve } from "path";
-import { allowsJsx, isProjectSource } from "./files";
-import { aliasCandidates, readPathsConfig } from "./config";
+import { dirname, isAbsolute, join, relative, resolve } from "path";
+import { allowsJsx, isProjectSource, isTestFile } from "./files";
+import { aliasCandidates, readPathsConfig, type PathsConfig } from "./config";
+import { readWorkspacePackages, workspaceCandidates, type WorkspaceMap } from "./workspaces";
 import { resolveExportedName, resolveImport } from "./imports";
 import { functionValues } from "./function-values";
 import { collectGarbage } from "./memory";
 
 export { allowsJsx, isProjectSource } from "./files";
 export { aliasCandidates, parseJsonc } from "./config";
+export { readWorkspacePackages, workspaceCandidates } from "./workspaces";
 export { resolveImport } from "./imports";
 
 type Feed = NonNullable<Use["feeds"]>[number];
@@ -28,6 +30,26 @@ type Feed = NonNullable<Use["feeds"]>[number];
  * into 1.1GB of JSON. The viewer only renders a single line anyway.
  */
 const MAX_SNIPPET = 200;
+
+/** Freezes a file's records (VENA_FREEZE=1), so a write into them throws. */
+function deepFreeze(value: unknown, seen = new Set<unknown>()): void {
+  if (value === null || typeof value !== "object" || seen.has(value)) return;
+  seen.add(value);
+  if (value instanceof Map) { for (const [k, v] of value) { deepFreeze(k, seen); deepFreeze(v, seen); } return; }
+  if (value instanceof Set) { for (const v of value) deepFreeze(v, seen); return; }
+  Object.freeze(value);
+  for (const v of Object.values(value)) deepFreeze(v, seen);
+}
+
+/** A return entry with arrays of its own, so linking can add to them. */
+function copyReturn(r: NonNullable<Binding["returns"]>[number]): NonNullable<Binding["returns"]>[number] {
+  return {
+    ...r,
+    ...(r.ways && { ways: [...r.ways] }),
+    ...(r.at && { at: r.at.map((a) => ({ ...a })) }),
+    ...(r.calls && { calls: [...r.calls] }),
+  };
+}
 
 /**
  * A declaration's file+start is unique, so it doubles as a stable node id
@@ -41,23 +63,8 @@ function nodeId(file: string, start: number): string {
   return `${file}:${start}`;
 }
 
-/**
- * Analyzes all source files in the given project directory, building a comprehensive
- * data flow graph of declarations, uses, and flow connections (feeds/returns/edges).
- *
- * @param {string} projectDir - The path to the root directory to be analyzed.
- * @returns {Promise<{
- *   graph: Graph,                                 // The constructed data flow graph.
- *   filesAnalysed: number,                        // Number of files successfully analyzed.
- *   lookups: {                                    // Stats on identifier lookups.
- *     resolved: number,                           // Identifiers resolved to a declaration.
- *     unresolved: number,                         // Identifiers not resolved.
- *     external: number                            // Identifiers resolved as external (globals).
- *   },
- *   skipped: { file: string, reason: string }[]   // Files that could not be parsed and why.
- * }>}
- */
-export async function analyse(projectDir: string): Promise<{
+/** What a build gives: the graph, and how complete it is. */
+export type Analysis = {
   graph: Graph,
   filesAnalysed: number,
   /** Every identifier lookup across every file, bucketed. `unresolved` is the
@@ -88,10 +95,174 @@ export async function analyse(projectDir: string): Promise<{
     noDeclaration: number,
     linked: number,
   },
-}> {
+};
+
+/** A project's files, each read and walked on its own: what linking starts
+ *  from. linkProject never changes them, so after a file changes only that
+ *  file needs reading again before the project is linked again. */
+export interface ProjectRecords {
+  projectDir: string;
+  treeResults: Record<string, Results>;
+  fileTexts: Record<string, string>;
+  skipped: { file: string, reason: string }[];
+}
+
+/**
+ * Analyzes all source files in the given project directory, building a comprehensive
+ * data flow graph of declarations, uses, and flow connections (feeds/returns/edges).
+ *
+ * @param {string} projectDir - The path to the root directory to be analyzed.
+ * @returns {Promise<{
+ *   graph: Graph,                                 // The constructed data flow graph.
+ *   filesAnalysed: number,                        // Number of files successfully analyzed.
+ *   lookups: {                                    // Stats on identifier lookups.
+ *     resolved: number,                           // Identifiers resolved to a declaration.
+ *     unresolved: number,                         // Identifiers not resolved.
+ *     external: number                            // Identifiers resolved as external (globals).
+ *   },
+ *   skipped: { file: string, reason: string }[]   // Files that could not be parsed and why.
+ * }>}
+ */
+export async function analyse(projectDir: string): Promise<Analysis> {
+  return linkProject(await readProject(projectDir), collectGarbage);
+}
+
+/** Step 0: the project's source files and package.json files, as absolute paths. */
+export async function listProject(projectDir: string): Promise<{ sourcePaths: string[], packageJsonPaths: string[] }> {
+  // package.json rides along in the same scan: the workspace resolver needs
+  // every one of them, and a second walk of the tree would cost more than
+  // the whole scan does on a repo with node_modules installed.
+  const glob = new Glob("**/{package.json,*.{ts,tsx,js,jsx,mjs,cjs}}");
+
+  // Step 0: collect the file list before parsing any of it. Scanning and
+  // parsing used to be one pass, which meant the set of project files wasn't
+  // known until the last file had been walked — and an alias resolver has to
+  // choose between the several targets a `paths` entry can list, which it can
+  // only do by asking which of them exists. Splitting the pass costs one extra
+  // traversal of an in-memory list and makes that question answerable.
+  const sourcePaths: string[] = [];
+  const packageJsonPaths: string[] = [];
+  for await (const file of glob.scan(projectDir)) {
+    // disregards non-project source files
+    // specified in the isProjectSource function
+    if (!isProjectSource(file)) continue;
+    if (file === "package.json" || file.endsWith("/package.json")) packageJsonPaths.push(resolve(projectDir, file));
+    else sourcePaths.push(resolve(projectDir, file));
+  }
+  return { sourcePaths, packageJsonPaths };
+}
+
+/**
+ * What a specifier means in this project: which file, or which package. It
+ * depends on the whole project, not only the importing file: which files
+ * exist, and what tsconfig and every package.json say.
+ *
+ * Gap 22: teach the walker this project's own specifier vocabulary. Without
+ * it every aliased import is read as a package and skipped, which on a repo
+ * that uses them is not an edge case — it was a third of all in-project
+ * imports on excalidraw, and each one hid a whole subtree.
+ *
+ * Workspace packages: a monorepo's packages import each other by the
+ * name in their package.json, which reads as a dependency unless something
+ * says otherwise — 42% of Documenso's imports were these, and every edge
+ * between its packages was missing.
+ */
+export function specifierResolver(projectFiles: Set<string>, pathsConfig: PathsConfig, workspaces: WorkspaceMap): SpecifierResolver {
+  const usesAliases = Object.keys(pathsConfig.paths).length > 0;
+  const firstReal = (candidates: string[]) => candidates.find((candidate) => resolveImport(candidate, projectFiles));
+  return usesAliases || workspaces.size
+    ? (raw, importerFile) => {
+        if (raw.startsWith(".")) return resolve(dirname(importerFile), raw);
+        // tsconfig `paths` first: it is the project saying outright what a
+        // specifier means, and a package name it maps is mapped on purpose.
+        const aliased = usesAliases ? aliasCandidates(raw, pathsConfig) : [];
+        // A matched pattern with several targets is a fallback list; the first
+        // one that names a real file is the one meant.
+        const viaAlias = firstReal(aliased);
+        if (viaAlias) return viaAlias;
+        // Then the workspace: only a candidate that is a real project file
+        // counts. A sibling package whose entry is build output (`dist/`) has
+        // no source here to link to, so it stays the package it was.
+        const viaWorkspace = firstReal(workspaceCandidates(raw, workspaces));
+        if (viaWorkspace) return viaWorkspace;
+        // No pattern matched, so this really is a package — leave it as written
+        // so it stays distinguishable from an in-project import that failed.
+        // An alias that matched but found no file falls back to its first
+        // target, which keeps the failure *visible*: it is an absolute path, so
+        // the unlinked counter sees an in-project miss rather than mistaking it
+        // for a dependency.
+        return aliased[0] ?? raw;
+      }
+    : relativeSpecifierResolver;
+}
+
+/** Parses one file. Throws when it can't be parsed. */
+export function parseSource(path: string, code: string) {
+  return parse(code, { loc: true, range: true, jsx: allowsJsx(path) });
+}
+
+/** A skipped file's entry: the parser's first line of complaint. */
+export function skippedFile(file: string, error: unknown): { file: string, reason: string } {
+  return { file, reason: String((error as Error).message).split("\n")[0]! };
+}
+
+/** Steps 0 and 1: find the project's files, then read and walk each one. */
+export async function readProject(projectDir: string): Promise<ProjectRecords> {
+  const { sourcePaths, packageJsonPaths } = await listProject(projectDir);
+  const resolveSpecifier = specifierResolver(
+    new Set(sourcePaths), await readPathsConfig(projectDir), await readWorkspacePackages(packageJsonPaths));
+
   // keep each file's source around so edge clicks can show the actual code
   // at the use site, not just a file:line reference.
   const fileTexts: Record<string, string> = {};
+
+  // Step 1: parse + walk every file in the project.
+  const treeResults: Record<string, Results> = {};
+  const skipped: { file: string, reason: string }[] = [];
+
+  for (const absolutePath of sourcePaths) {
+    // reads the file's text content
+    const code = await Bun.file(absolutePath).text();
+
+    // Parse, and survive files that don't. A project you didn't write will
+    // contain something this parser can't handle — a syntax level newer than
+    // the installed version, a file the glob shouldn't have matched, a
+    // half-finished edit. Letting that throw meant one bad file produced no
+    // graph at all rather than a graph missing one file, which is the
+    // difference between a degraded result and no result. Skips are collected
+    // and returned rather than swallowed: an unanalysed file is a hole in the
+    // graph, and a hole nobody is told about is worse than one they are.
+    let tree;
+    try {
+      tree = parseSource(absolutePath, code);
+    } catch (error) {
+      skipped.push(skippedFile(absolutePath, error));
+      continue;
+    }
+
+    // collects the variables in the AST
+    // and stores the results in the treeResults object
+    // format: {"some path": Results}
+    treeResults[absolutePath] = collectVariables(tree, absolutePath, resolveSpecifier);
+    // stores the file's text content
+    fileTexts[absolutePath] = code;
+  }
+
+  return { projectDir, treeResults, fileTexts, skipped };
+}
+
+/** Steps 2 to 5: link the files' records into one graph. It reads `records`
+ *  and never writes into them (see `own` below), so the same records can be
+ *  linked again.
+ *
+ *  `collect` runs between stages. A one-off build passes collectGarbage, which
+ *  keeps its peak memory down. A live graph doesn't: with every file's records
+ *  in memory each collection is slow, and on Cal they doubled the time to link
+ *  after an edit (1.5 s to 3.1 s). */
+export function linkProject(records: ProjectRecords, collect: () => void = () => {}): Analysis {
+  const { projectDir, treeResults, fileTexts, skipped } = records;
+  if (process.env.VENA_FREEZE) deepFreeze(treeResults);
+  collect();
 
   /** Lines per file, split once — `codeAt` is called for every occurrence of
    *  every edge, and re-splitting a large source each time is not free. */
@@ -115,78 +286,22 @@ export async function analyse(projectDir: string): Promise<{
     return text.length > MAX_SNIPPET ? `${text.slice(0, MAX_SNIPPET)}…` : text;
   }
 
-  const glob = new Glob("**/*.{ts,tsx,js,jsx,mjs,cjs}");
 
-  // Step 0: collect the file list before parsing any of it. Scanning and
-  // parsing used to be one pass, which meant the set of project files wasn't
-  // known until the last file had been walked — and an alias resolver has to
-  // choose between the several targets a `paths` entry can list, which it can
-  // only do by asking which of them exists. Splitting the pass costs one extra
-  // traversal of an in-memory list and makes that question answerable.
-  const sourcePaths: string[] = [];
-  for await (const file of glob.scan(projectDir)) {
-    // disregards non-project source files
-    // specified in the isProjectSource function
-    if (!isProjectSource(file)) continue;
-    sourcePaths.push(resolve(projectDir, file));
-  }
-  const projectFiles = new Set(sourcePaths);
-
-  // Gap 22: teach the walker this project's own specifier vocabulary. Without
-  // it every aliased import is read as a package and skipped, which on a repo
-  // that uses them is not an edge case — it was a third of all in-project
-  // imports on excalidraw, and each one hid a whole subtree.
-  const pathsConfig = await readPathsConfig(projectDir);
-  const usesAliases = Object.keys(pathsConfig.paths).length > 0;
-  const resolveSpecifier: SpecifierResolver = usesAliases
-    ? (raw, importerFile) => {
-        if (raw.startsWith(".")) return resolve(dirname(importerFile), raw);
-        const candidates = aliasCandidates(raw, pathsConfig);
-        // No pattern matched, so this really is a package — leave it as written
-        // so it stays distinguishable from an in-project import that failed.
-        if (!candidates.length) return raw;
-        // A matched pattern with several targets is a fallback list; the first
-        // one that names a real file is the one meant. Falling back to
-        // candidates[0] when none do keeps the failure *visible*: it is an
-        // absolute path, so the unlinked counter sees an in-project miss rather
-        // than mistaking it for a dependency.
-        return candidates.find((candidate) => resolveImport(candidate, projectFiles)) ?? candidates[0]!;
-      }
-    : relativeSpecifierResolver;
-
-  // Step 1: parse + walk every file in the project.
-  const treeResults: Record<string, Results> = {};
-  const skipped: { file: string, reason: string }[] = [];
-
-  for (const absolutePath of sourcePaths) {
-    // reads the file's text content
-    const code = await Bun.file(absolutePath).text();
-
-    // Parse, and survive files that don't. A project you didn't write will
-    // contain something this parser can't handle — a syntax level newer than
-    // the installed version, a file the glob shouldn't have matched, a
-    // half-finished edit. Letting that throw meant one bad file produced no
-    // graph at all rather than a graph missing one file, which is the
-    // difference between a degraded result and no result. Skips are collected
-    // and returned rather than swallowed: an unanalysed file is a hole in the
-    // graph, and a hole nobody is told about is worse than one they are.
-    let tree;
-    try {
-      tree = parse(code, { loc: true, range: true, jsx: allowsJsx(absolutePath) });
-    } catch (error) {
-      skipped.push({ file: absolutePath, reason: String((error as Error).message).split("\n")[0]! });
-      continue;
+  // Linking never writes into a file's own results (treeResults). A live graph
+  // links the same results again after every edit, and anything written into
+  // them would be there twice the next time. What linking adds goes on the
+  // graph node it makes for a declaration instead: a copy that owns its arrays
+  // (uses, returns), made the first time linking adds something. Its id is set
+  // in step 3, so the key order matches the node a declaration always made.
+  const nodeOf = new Map<Binding, GraphNode>();
+  const own = (b: Binding): GraphNode => {
+    let node = nodeOf.get(b);
+    if (!node) {
+      node = { ...b, uses: [...b.uses], ...(b.returns && { returns: b.returns.map(copyReturn) }) } as GraphNode;
+      nodeOf.set(b, node);
     }
-
-    // collects the variables in the AST
-    // and stores the results in the treeResults object
-    // format: {"some path": Results}
-    treeResults[absolutePath] = collectVariables(tree, absolutePath, resolveSpecifier);
-    // stores the file's text content
-    fileTexts[absolutePath] = code;
-  }
-
-  collectGarbage();
+    return node;
+  };
   // Step 2: for each file, for each import declaration, find the real
   // declaration in the source file and move the uses onto it.
   const analysedFiles = new Set(Object.keys(treeResults));
@@ -238,10 +353,16 @@ export async function analyse(projectDir: string): Promise<{
   // yields a parameter — a package, an unlinked import, or no parameter at
   // that position. Filled up front, so each skip below falls back to it.
   const deferredFallbacks = new Map<string, Feed[]>();
+  // Call ends (see endFor in calls.ts), and the deferred arguments whose
+  // callee we can read after all: those don't end in the call, they are
+  // simply not read by it.
+  const callEnds = new Set<string>();
+  const readInside = new Set<string>();
   for (const fileResults of Object.values(treeResults)) {
     for (const d of fileResults.deferredCallFeeds) {
       deferredFallbacks.set(nodeId(d.callee.file, d.id), d.fallback);
     }
+    for (const decl of fileResults.declarations) if (decl.kind === "call") callEnds.add(nodeId(decl.file, decl.start));
   }
 
   for (const fileResults of Object.values(treeResults)) {
@@ -268,16 +389,23 @@ export async function analyse(projectDir: string): Promise<{
 
       // Ask the module for the name *it* knows this by, and let it forward the
       // question through as many re-exports as it takes.
+      const forwardedTo = new Set<string>();
       const realDec = resolveExportedName(
         resolvedSource,
         binding.imported ?? binding.name,
         treeResults,
         analysedFiles,
         new Set(),
+        forwardedTo,
       );
 
       if (!realDec) {
-        if (scored) imports.noDeclaration++;
+        // A project module that republishes a dependency's name (`export {
+        // Button } from "react-email"`) has nothing of ours behind it. Counting
+        // it as a miss made the unlinked number grow every time more imports
+        // were resolved into the project — workspace packages are full of
+        // these barrels — when no edge was missing at all.
+        if (scored) forwardedTo.size ? imports.external++ : imports.noDeclaration++;
         continue;
       }
       if (scored) imports.linked++;
@@ -292,13 +420,17 @@ export async function analyse(projectDir: string): Promise<{
       for (const d of fileResults.deferredCallFeeds) {
         if (d.callee !== binding || d.member !== undefined) continue;
         const realParams = argTargets(realDec, d.argIndex, d.key);
-        if (!realParams) continue;
+        if (!realParams) {
+          if (realDec.kind === "function" || realDec.kind === "class") readInside.add(nodeId(binding.file, d.id));
+          continue;
+        }
         // Set the key value pair HERE ("file.ts:-1": the parameters it reaches)
         deferredFeedResolutions.set(nodeId(binding.file, d.id), realParams);
         deferredLandings.set(nodeId(binding.file, d.id), { fn: realDec, argIndex: d.argIndex, key: d.key });
       }
 
-      for (const use of binding.uses) realDec.uses.push(use);
+      const linked = own(realDec);
+      for (const use of binding.uses) linked.uses.push(use);
     }
   }
 
@@ -433,8 +565,12 @@ export async function analyse(projectDir: string): Promise<{
           realParams.push(param);
         }
       }
-      if (methods.length === 0 || (realParams.length === 0 && methods.every((m) => argTargets(m, d.argIndex, d.key) === undefined))) continue;
+      if (methods.length === 0) continue;
       const key = nodeId(d.callee.file, d.id);
+      if (realParams.length === 0 && methods.every((m) => argTargets(m, d.argIndex, d.key) === undefined)) {
+        readInside.add(key);
+        continue;
+      }
       deferredFeedResolutions.set(key, realParams);
       deferredLandings.set(key, { fn: methods[0]!, argIndex: d.argIndex, key: d.key, fnOf, several: methods.length > 1 });
     }
@@ -446,14 +582,14 @@ export async function analyse(projectDir: string): Promise<{
       for (const method of methods) {
         const use = methods.length === 1 ? d.use
           : { ...d.use, ...(d.use.feeds && { feeds: d.use.feeds.map((f) => ({ ...f, inferred: true })) }) };
-        attachUse(method, use, d.inReturnStatement, d.fn);
+        attachUse(own(method), { ...use }, d.inReturnStatement, d.fn && own(d.fn));
       }
     }
     // `o.x` read: the field, or the method when it isn't called.
     for (const d of fileResults.deferredMemberReads) {
       const cls = classOfReceiver(d.receiver);
       const member = cls && (fieldOfClass(cls, d.member) ?? methodOfClass(cls, d.member));
-      if (member) attachUse(member, d.use, d.inReturnStatement, d.fn);
+      if (member) attachUse(own(member), { ...d.use }, d.inReturnStatement, d.fn && own(d.fn));
     }
     // `o.x = v` writes field `x`; `o.f[k] = v` writes through field `f`.
     for (const d of fileResults.deferredMemberWrites) {
@@ -504,33 +640,19 @@ export async function analyse(projectDir: string): Promise<{
       ];
     }
     if (aroundFeeds.has(key)) return around.map((e) => carryLanding(withShape(e, fed.shape), fed));
-    const fallback = deferredFallbacks.get(key);
+    let fallback = deferredFallbacks.get(key);
     if (!fallback) return [fed];
+    if (readInside.has(key)) fallback = fallback.filter((f) => !callEnds.has(nodeId(f.file, f.start)));
     // A slot (see function-values.ts) is no guess: the call is through a value.
+    // Nor is a call end (endFor): the value really is passed to that call.
     return fallback.flatMap(expandDeferred).map((e) => ({
       ...carryLanding(withShape(e, fed.shape), fed),
+      ...(fed.piece && { piece: true as const }),
       inferred: e.start >= SLOT_BASE ? e.inferred === true || fed.inferred === true : true,
     }));
   };
 
-  for (const fileResults of Object.values(treeResults)) {
-    for (const declaration of [...fileResults.declarations, ...fileResults.globals.values()]) {
-      for (const use of declaration.uses) {
-        if (!use.feeds?.some((fed) => fed.start < 0)) continue;
-        // One entry per target, proven if any route to it was — the same rule
-        // the engine applies to its own placeholders.
-        const byTarget = new Map<string, Feed>();
-        for (const fed of use.feeds.flatMap(expandDeferred)) {
-          const key = nodeId(fed.file, fed.start);
-          const seen = byTarget.get(key);
-          if (!seen || (seen.inferred && !fed.inferred)) byTarget.set(key, fed);
-        }
-        use.feeds = [...byTarget.values()];
-      }
-    }
-  }
-
-  collectGarbage();
+  collect();
   // Step 3: move the declarations into a flat "nodes" array:
   // every declaration from every file, uses already attached.
   const graph: Graph = { root: projectDir, nodes: [], edges: [] };
@@ -544,12 +666,14 @@ export async function analyse(projectDir: string): Promise<{
       if (declaration.kind === "import") continue;
 
       // A return's conditions, as text (see `Use.when`).
-      for (const returned of declaration.returns ?? []) {
+      for (const returned of own(declaration).returns ?? []) {
         for (const at of returned.at ?? []) {
           if (at.when) at.when = whenText(declaration.file, at.when as Guard[]);
         }
       }
-      graph.nodes.push({ ...declaration, id: nodeId(declaration.file, declaration.start) });
+      const node = own(declaration);
+      node.id = nodeId(declaration.file, declaration.start);
+      graph.nodes.push(node);
     }
   }
 
@@ -571,7 +695,22 @@ export async function analyse(projectDir: string): Promise<{
     }
   }
 
-  collectGarbage();
+  for (const node of graph.nodes) {
+    node.uses.forEach((use, i) => {
+      if (!use.feeds?.some((fed) => fed.start < 0)) return;
+      // One entry per target, proven if any route to it was — the same rule
+      // the engine applies to its own placeholders.
+      const byTarget = new Map<string, Feed>();
+      for (const fed of use.feeds.flatMap(expandDeferred)) {
+        const key = nodeId(fed.file, fed.start);
+        const seen = byTarget.get(key);
+        if (!seen || (seen.inferred && !fed.inferred)) byTarget.set(key, fed);
+      }
+      node.uses[i] = { ...use, feeds: [...byTarget.values()] };
+    });
+  }
+
+  collect();
   // Step 4: read the feeds stamped on each use: the use's owning declaration is
   // the thing being used, and use.feeds names the declaration that use flows into.
   // Draw an edge owning declaration -> fed declaration for each one, keeping
@@ -618,6 +757,7 @@ export async function analyse(projectDir: string): Promise<{
         if (fed.from !== undefined) occurrence.from = fed.from;
         if (fed.fromPath !== undefined) occurrence.fromPath = fed.fromPath;
         if (fed.fallbackOf !== undefined) occurrence.fallbackOf = fed.fallbackOf;
+        if (fed.piece) occurrence.piece = true;
         if (fed.change) occurrence.change = changeText(use.file, fed.change);
         if (use.when) occurrence.when = whenText(use.file, use.when);
         edge.occurrences.push(occurrence);
@@ -627,7 +767,11 @@ export async function analyse(projectDir: string): Promise<{
   }
   // The conditions are on the occurrences now; dropped from the uses so the
   // graph doesn't carry them twice.
-  for (const node of graph.nodes) for (const use of node.uses) delete use.when;
+  for (const node of graph.nodes) node.uses = node.uses.map((use) => {
+    if (!use.when) return use;
+    const { when: _when, ...rest } = use;
+    return rest;
+  });
   // Stamped only when true, so a proven edge keeps the shape it always had.
   for (const [key, edge] of edgesByKey) {
     if (allInferred.get(key)) edge.inferred = true;
@@ -639,9 +783,34 @@ export async function analyse(projectDir: string): Promise<{
   // A loop, not `push(...)`: a large repo has more edges than a call has room for arguments.
   for (const edge of edgesByKey.values()) graph.edges.push(edge);
 
-  collectGarbage();
+  collect();
   // Step 5: calls made through a value, now that the whole graph exists.
-  functionValues(graph, Object.values(treeResults).flatMap((r) => r.valueCalls), (holder) => linkedImports.get(holder));
+  functionValues(graph, Object.values(treeResults).flatMap((r) => r.valueCalls), (holder) => linkedImports.get(holder), collect);
+  pruneCallEnds(graph);
+  // A function's params and slots hold its parameters' bindings, written out
+  // again in full. Linking added to the parameter nodes, not the records, so
+  // these show those nodes (less the id, as the records they held never had one).
+  // One copy per parameter, shared by the params list and every slot.
+  const views = new Map<Binding, Binding>();
+  const linkedView = (b: Binding): Binding => {
+    const linked = nodeOf.get(b);
+    if (!linked) return b;
+    let view = views.get(b);
+    if (!view) {
+      const { id: _id, ...rest } = linked;
+      views.set(b, view = rest);
+    }
+    return view;
+  };
+  for (const node of graph.nodes) {
+    if (node.params) node.params = node.params.map(linkedView);
+    if (node.slots) node.slots = node.slots.map((slot) => ({
+      ...slot,
+      names: slot.names.map(linkedView),
+      ...(slot.keys && { keys: Object.fromEntries(Object.entries(slot.keys).map(([k, bs]) => [k, bs.map(linkedView)])) }),
+      ...(slot.restKey && { restKey: linkedView(slot.restKey) }),
+    }));
+  }
 
   // Imports, so an address can name data by the name a file imports it as.
   graph.imports = [];
@@ -668,4 +837,35 @@ export async function analyse(projectDir: string): Promise<{
   const unlinkedImports = imports.noFile + imports.noDeclaration;
 
   return {graph, filesAnalysed: Object.keys(treeResults).length, lookups, skipped, unlinkedImports, imports};
+}
+
+/**
+ * Call ends (see endFor in engine/calls.ts) are where data leaves the code we
+ * can read, so only data counts: a function handed to a call (`useEffect(fn)`,
+ * `router.post(path, handler)`) is a callback, not a value going out, and a
+ * test's `expect(x).toBe(y)` is no destination. An end nothing reaches any
+ * more — those, or the guesses of a call that found its function — goes too.
+ */
+function pruneCallEnds(graph: Graph): void {
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const isEnd = (id: string) => byId.get(id)?.kind === "call";
+  const dropped = new Set<string>();
+  graph.edges = graph.edges.filter((edge) => {
+    if (!isEnd(edge.target)) return true;
+    const end = byId.get(edge.target)!;
+    const source = byId.get(edge.source);
+    const keep = source?.kind !== "function" && source?.kind !== "class" && !isTestFile(relative(graph.root, end.file));
+    if (!keep) dropped.add(`${edge.source}>${edge.target}`);
+    return keep;
+  });
+  const reached = new Set<string>();
+  for (const edge of graph.edges) if (isEnd(edge.target)) reached.add(edge.target);
+  graph.nodes = graph.nodes.filter((n) => n.kind !== "call" || reached.has(n.id));
+  // A use that only fed a dropped end is a plain use again (see usesLine).
+  if (dropped.size === 0) return;
+  for (const node of graph.nodes) {
+    node.uses = node.uses.map((use) => use.feeds
+      ? { ...use, feeds: use.feeds.filter((fed) => !dropped.has(`${node.id}>${nodeId(fed.file, fed.start)}`)) }
+      : use);
+  }
 }

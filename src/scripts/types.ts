@@ -5,6 +5,7 @@
  * `flow.ts` (and `debug.ts`) consume them across every file in a project
  * to build the final dependency graph.
  */
+import type { TSESTree } from "@typescript-eslint/typescript-estree";
 
 /**
  * The category of a `Binding`. Roughly "what kind of thing was declared":
@@ -61,6 +62,9 @@ export type Kind = "function" |
      *  (or the result) of a call made through a value (`h.fn(x)`, `f(v)` with
      *  `f` a parameter), until the functions that value can hold are found. */
     "slot" |
+    /** A call we can't see into (a package's, an unresolved one) whose
+     *  result goes nowhere: where the values passed to it end. */
+    "call" |
     /** A runtime global holding data (`process`, `window`, `localStorage`):
      *  one node for the whole project, with no file or line of its own. */
     "global"
@@ -91,6 +95,10 @@ export type Kind = "function" |
  * strongest; nested changes keep the strongest.
  */
 export type FlowShape = "same" | "part" | "contained" | "result" | "computed";
+
+/** A function type as declared: an alias's name (`H`), or the type written
+ *  out (`(c: Ctx) => R`). See `functionTypeOf` in engine/state.ts. */
+export type FunctionType = string | TSESTree.TSFunctionType;
 
 export type ParamSlot = {
     names: Binding[];
@@ -258,6 +266,10 @@ export interface Use {
         /** The pass-through guess for a call made through a value, starting at
          *  this offset: dropped once the functions it calls are found. */
         fallbackOf?: number;
+        /** Passed through a call we can't see into only in part (calls.ts
+         *  `pieceOf`): `f({ k: fn })`, `const { a } = f(fn)`. What arrives is
+         *  then no guess at being the value itself (function-values.ts). */
+        piece?: true;
         /** `contained`: every property it is under, outermost first, when
          *  that's more than one (`{ top: { mid: x } }` gives `top.mid`). A
          *  last `*` says a computed key follows: somewhere under the rest. */
@@ -362,8 +374,9 @@ export type Scope = {
      *  restoring one without the other silently mislabels edges. */
     savedFeedsInferred?: boolean;
     /** Function scopes only: the function type the function says it returns
-     *  (`(): H => …`), or null when it says none. Blocks leave it unset. */
-    fnReturnType?: string | null;
+     *  (`(): H => …`, or written out: `(): ((c: Ctx) => R) => …`), or null
+     *  when it says none. Blocks leave it unset. */
+    fnReturnType?: FunctionType | null;
     /** The `currentFunction` that was active just before entering this
      *  scope, restored when the scope is popped so flow tracking doesn't
      *  leak into or out of the scope it doesn't belong to. */
@@ -573,6 +586,8 @@ export type Occurrence = {
     intoPath?: string;
     /** Analyse only; see `Use.feeds`. */
     fallbackOf?: number;
+    /** Analyse only; see `Use.feeds`. */
+    piece?: true;
     /** The target receives this property of the source. */
     from?: string;
     /** Every property it receives, when more than one; see `Use.feeds`. */

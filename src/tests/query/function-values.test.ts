@@ -133,3 +133,58 @@ test("function values: a callback stored in an imported object, called through i
     await done();
     expect(steps.map((s) => `${s.node.name}@${s.node.line}`)).toContain("out@3");
 });
+
+// What a call through a value gives back depends on which function the value
+// held. `f(x)` with `f` a parameter linked f to the result; `this.getPath(req)`
+// linked nothing, so a trace back from Hono's `path` reached getPath's
+// functions but never the option they were chosen from.
+test("callee provenance: the result of a call through a field comes from the field too", async () => {
+    const src = lines(
+        "function getPath(r: string) { return r }",                                                // 1
+        "type Opts = { getPath?: (r: string) => string }",                                         // 2
+        "class App {",                                                                             // 3
+        "  getPath: (r: string) => string",                                                        // 4
+        "  constructor(options: Opts) { this.getPath = options.getPath ?? getPath }",              // 5
+        "  run(req: string) { const path = this.getPath(req); return path }",                      // 6
+        "  pass(req: string) { return this.getPath(req) }",                                        // 7
+        "}",
+        "export function use(app: App) { const p = app.pass('x') }",                               // 9
+    );
+    const back = await reach(src, "m.ts:6:path", "backward");
+    expect(back).toEqual(expect.arrayContaining(["getPath@4", "options@5"]));
+    // Handed straight back: the caller's result comes from the field as well.
+    expect(await reach(src, "m.ts:9:p", "backward")).toEqual(expect.arrayContaining(["getPath@4", "options@5"]));
+    // And forward: the option reaches the result it chose.
+    expect(await reach(src, "m.ts:5:options", "forward")).toContain("path@6");
+});
+
+test("callee provenance: a field called with no function found still feeds the result", async () => {
+    const src = lines(
+        "type Opts = { cb: (r: string) => string }",                                               // 1
+        "class S { cb: (r: string) => string; constructor(o: Opts) { this.cb = o.cb } go(v: string) { const r = this.cb(v) } }", // 2
+    );
+    expect(await reach(src, "m.ts:2:r", "backward")).toEqual(expect.arrayContaining(["cb@2", "o@2"]));
+});
+
+// Hono's compose() calls `onError(err, c)`: the app's own default handler, or
+// any of the dozens of handlers its tests install. Over the cap, the call
+// found nothing at all, and the error never reached the default handler.
+test("function values: over the cap, a call outside the tests still reaches the app's own functions", async () => {
+    const handlers = Array.from({ length: 21 }, (_, i) => `run((e) => { const seen${i} = e })`).join("\n");
+    const { graph, done } = await graphOf({
+        "app.ts": lines(
+            "declare function src(): Error",                                                   // 1
+            "const fallback = (err: Error) => { const shown = err }",                          // 2
+            "export function run(onError: (e: Error) => void = fallback) { const err = src(); onError(err) }", // 3
+            "run(fallback)",                                                                   // 4
+        ),
+        "app.test.ts": `import { run } from "./app"\n${handlers}`,
+    });
+    const [start] = resolveTarget(graph as Graph, "app.ts:3:err");
+    const found = traverse(graph as Graph, indexGraph(graph as Graph), start!, { maxDepth: 10, maxNodes: 1000 }).steps.map((s) => `${s.node.name}@${s.node.line}`);
+    expect(found).toContain("shown@2");
+    // A guess: the tests' handlers are left out, so strict traces drop it.
+    const strict = traverse(graph as Graph, indexGraph(graph as Graph), start!, { maxDepth: 10, maxNodes: 1000, strict: true }).steps.map((s) => `${s.node.name}@${s.node.line}`);
+    expect(strict).not.toContain("shown@2");
+    await done();
+});

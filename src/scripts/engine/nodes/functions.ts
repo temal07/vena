@@ -4,10 +4,10 @@
  */
 import { TSESTree } from "@typescript-eslint/typescript-estree";
 import type { Binding, ParamSlot, Results, Scope, Use } from "../../types";
-import { declareField, receiverOf, STORING_METHODS, thisFieldOf, throughWriteTarget, typeNameOf } from "../classes";
+import { declareField, functionTypeIn, receiverOf, STORING_METHODS, thisFieldOf, throughWriteTarget, typeNameOf } from "../classes";
 import { slotOf } from "../params";
 import { chainOf, makeBinding, placeholder } from "../scope";
-import { stampedFeeds, markReturn } from "../shapes";
+import { ARG_WRAPPERS, stampedFeeds, markReturn } from "../shapes";
 import { type CallSite, state } from "../state";
 import { trace } from "../trace-hook";
 import { attachUse, feedOf, makeUse } from "../uses";
@@ -94,11 +94,18 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
     if (declaredAs) {
         slots.forEach((slot, index) => {
             const only = slot.names.length === 1 ? slot.names[0] : undefined;
-            if (only && !only.typeName && !slot.keys && !slot.rest) only.contextType = { alias: declaredAs, index };
+            if (!only || only.typeName || slot.keys || slot.rest) return;
+            // Written out: the type at that position is the parameter's own.
+            if (typeof declaredAs !== "string") {
+                const typeName = typeNameOf((declaredAs.params[index] as { typeAnnotation?: TSESTree.TSTypeAnnotation } | undefined)?.typeAnnotation);
+                if (typeName) only.typeName = typeName;
+                return;
+            }
+            only.contextType = { alias: declaredAs, index };
         });
     }
     // `(): H => async (c) => …` — an arrow's expression body is what it returns.
-    const returnsType = typeNameOf(node.returnType);
+    const returnsType = functionTypeIn(node.returnType);
     if (returnsType && (node.body?.type === "ArrowFunctionExpression" || node.body?.type === "FunctionExpression")) {
         state.functionTypeOf.set(node.body, returnsType);
     }
@@ -123,7 +130,7 @@ export function enterFunction(node: TSESTree.FunctionDeclaration | TSESTree.Func
         savedFunction: state.currentFunction,
         savedInReturn: state.inReturnStatement,
         savedThisClass: state.thisClass,
-        fnReturnType: typeNameOf(node.returnType) ?? null,
+        fnReturnType: functionTypeIn(node.returnType) ?? null,
     });
     // `this`: an arrow keeps the one around it; a method's is its class;
     // any other function gets a `this` of its own, which is no class we know.
@@ -263,6 +270,66 @@ function itemTargets(node: TSESTree.CallExpression | TSESTree.NewExpression, cal
     });
 }
 
+/** Promise methods that hand on what the call gave: `send(x).catch(log)`. */
+const CHAINED = new Set(["then", "catch", "finally"]);
+
+/**
+ * Whether what takes the call's result takes only part of it: a property of
+ * it (`f(x).a`), or pieces of it through a pattern (`const { a } = f(x)`,
+ * `[b] = f(x)`). Awaiting or casting it on the way keeps it whole.
+ */
+function resultInPart(node: TSESTree.CallExpression | TSESTree.NewExpression): boolean {
+    const ancestors = state.ancestors;
+    let child: TSESTree.Node = node;
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+        const parent = ancestors[i]!;
+        if (parent === child) continue;
+        if (parent.type === "AwaitExpression" || parent.type === "ChainExpression" || parent.type === "TSNonNullExpression" ||
+            parent.type === "TSAsExpression" || parent.type === "TSSatisfiesExpression" || parent.type === "TSTypeAssertion") {
+            child = parent;
+            continue;
+        }
+        if (parent.type === "MemberExpression") return parent.object === child;
+        // Declarators are walked from their declaration, which is the parent here.
+        if (parent.type === "VariableDeclarator") return parent.init === child && parent.id.type !== "Identifier";
+        if (parent.type === "VariableDeclaration") return parent.declarations.some((d) => d.init === child && d.id.type !== "Identifier");
+        if (parent.type === "AssignmentExpression") return parent.right === child && (parent.left.type === "ObjectPattern" || parent.left.type === "ArrayPattern");
+        return false;
+    }
+    return false;
+}
+
+/**
+ * True when nothing takes the call's result: it is a statement of its own,
+ * once `await`, `void`, `!`-free wrappers and `.then`/`.catch` chains are
+ * looked through. `if (has(x))` uses its result; `log(x);` doesn't.
+ */
+function resultDiscarded(node: TSESTree.CallExpression | TSESTree.NewExpression): boolean {
+    const ancestors = state.ancestors;
+    let child: TSESTree.Node = node;
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+        const parent = ancestors[i]!;
+        if (parent === child) continue;
+        if (parent.type === "ExpressionStatement") return true;
+        if (parent.type === "AwaitExpression" || parent.type === "ChainExpression" ||
+            parent.type === "TSNonNullExpression" || parent.type === "TSAsExpression" ||
+            (parent.type === "UnaryExpression" && parent.operator === "void")) {
+            child = parent;
+            continue;
+        }
+        // `send(x).catch(log)`: the chain's own call is the statement. The
+        // receiver is walked straight from the call, skipping the member.
+        if (parent.type === "CallExpression" && parent.callee.type === "MemberExpression" &&
+            parent.callee.object === child && !parent.callee.computed &&
+            parent.callee.property.type === "Identifier" && CHAINED.has(parent.callee.property.name)) {
+            child = parent;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
 /** Returns true when the walk should not go on into this node's children. */
 export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression, results: Results, stack: Scope[]): boolean {
     let calleeName: string | undefined;
@@ -334,23 +401,24 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             thisClass: state.thisClass,
             callee: node.callee,
             line: node.loc.start.line,
+            ...(resultDiscarded(node) && { discarded: true as const }),
+            ...(resultInPart(node) && { partial: true as const }),
         };
 
-        let save;
-        let saveInferred;
         for (let argIndex = 0; argIndex < node.arguments.length; argIndex++) {
-            save = state.currentFeedTargets;
-            saveInferred = state.currentFeedsInferred;
+            const save = state.currentFeedTargets;
+            const saveInferred = state.currentFeedsInferred;
             // Gaps 16 and 19 both started here as special cases: an imported
             // callee, and one declared later. With every callee resolved
             // after the walk, they are the general case.
             const target = placeholder(calleeName, node.range[0]);
-            state.pendingCalls.push({
-                site, argIndex, id: target.start, fallback: save,
+            // Where a stored argument goes; each piece of `push({ body: x })` too.
+            const storeFields = {
                 ...(storedInto !== undefined && stores(argIndex) && { storeTarget: throughWriteTarget(storedInto, save, true, false) }),
                 ...(storedOn !== undefined && stores(argIndex) && { storeOn: storedOn }),
-                ...(storing && !stores(argIndex) && { storesNothing: true }),
-            });
+                ...(storing && !stores(argIndex) && { storesNothing: true as const }),
+            };
+            state.pendingCalls.push({ site, argIndex, id: target.start, fallback: save, ...storeFields });
 
             // Gap 18: with no parameter to feed, fall through to the enclosing
             // target instead of dropping the argument. `x = y.replace(z)` used
@@ -369,28 +437,13 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             // carries its own inferred mark, set when it is resolved.
             state.currentFeedsInferred = false;
             const arg = node.arguments[argIndex];
-            if (arg?.type === "ObjectExpression") {
-                // Gap 26: `f({ title: t, text: x })` — each property is its own
-                // argument piece, so a destructured `{ title, text }` gets `t`
-                // and `x` apart. A spread or computed key stays whole.
-                for (const prop of arg.properties) {
-                    const key = prop.type === "Property" && !prop.computed
-                        ? (prop.key.type === "Identifier" ? prop.key.name
-                            : prop.key.type === "Literal" ? String(prop.key.value) : undefined)
-                        : undefined;
-                    if (key === undefined) {
-                        state.currentFeedTargets = [target];
-                        walkVariables(prop, results, stack);
-                        continue;
-                    }
+            if (arg) {
+                walkArgument(arg, (key) => {
+                    if (key === undefined) return target;
                     const piece = placeholder(calleeName, node.range[0]);
-                    state.pendingCalls.push({ site, argIndex, id: piece.start, fallback: save, key });
-                    state.currentFeedTargets = [piece];
-                    state.currentFeedsInferred = false;
-                    walkVariables((prop as TSESTree.Property).value, results, stack);
-                }
-            } else if (arg) {
-                walkVariables(arg, results, stack);   // guard: fewer args than params
+                    state.pendingCalls.push({ site, argIndex, id: piece.start, fallback: save, key, ...storeFields });
+                    return piece;
+                }, results, stack);
             }
             state.currentFeedTargets = save;
             state.currentFeedsInferred = saveInferred;
@@ -439,6 +492,70 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
         return true;
     }
     return false;
+}
+
+/**
+ * Gap 26: `f({ title: t, text: x })` — each property is its own argument
+ * piece, so a destructured `{ title, text }` gets `t` and `x` apart, and a
+ * parameter `o` gets x at `.text`. The same object literal passed on by what
+ * only decides whether it is passed — `f(c && { … })`, `f(c ? { … } : undefined)`,
+ * `f({ ...(c && { … }), z })`, `f({ … } as Opts)` — keeps its keys too: the
+ * object is conditional there, not computed. Tests (`c`) and anything that
+ * isn't an object literal are walked as the whole argument, as before.
+ *
+ * The nodes crossed are pushed as ancestors, so each piece keeps the
+ * conditions it is passed under, and `flowHere` (see `argPieceAt`) sees the
+ * same path this takes. `pieceFor(key)` gives the target for one key, or for
+ * the whole argument when there is none (a spread of anything else, a
+ * computed key).
+ */
+function walkArgument(node: TSESTree.Node, pieceFor: (key: string | undefined) => Binding, results: Results, stack: Scope[]): void {
+    const whole = (n: TSESTree.Node) => {
+        state.currentFeedTargets = [pieceFor(undefined)];
+        state.currentFeedsInferred = false;
+        walkVariables(n, results, stack);
+    };
+    const within = (n: TSESTree.Node, inside: () => void) => {
+        state.ancestors.push(n);
+        try { inside(); } finally { state.ancestors.pop(); }
+    };
+    const pieces = (n: TSESTree.Node): void => {
+        if (n.type === "ObjectExpression") {
+            within(n, () => {
+                for (const prop of n.properties) {
+                    if (prop.type === "SpreadElement") {
+                        within(prop, () => pieces(prop.argument));
+                        continue;
+                    }
+                    // A JSX spread (nodes/jsx.ts) stays whole, as any spread of a non-object does.
+                    const key = prop.type === "Property" && !prop.computed
+                        ? (prop.key.type === "Identifier" ? prop.key.name
+                            : prop.key.type === "Literal" ? String(prop.key.value) : undefined)
+                        : undefined;
+                    if (key === undefined) {
+                        whole(prop);
+                        continue;
+                    }
+                    state.currentFeedTargets = [pieceFor(key)];
+                    state.currentFeedsInferred = false;
+                    within(prop, () => walkVariables(prop.value, results, stack));
+                }
+            });
+        } else if (n.type === "LogicalExpression") {
+            within(n, () => { whole(n.left); pieces(n.right); });
+        } else if (n.type === "ConditionalExpression") {
+            within(n, () => { whole(n.test); pieces(n.consequent); pieces(n.alternate); });
+        } else if (ARG_WRAPPERS.has(n.type)) {
+            within(n, () => {
+                pieces((n as TSESTree.TSAsExpression).expression);
+                const type = (n as TSESTree.TSAsExpression).typeAnnotation;
+                if (type) whole(type);
+            });
+        } else {
+            whole(n);
+        }
+    };
+    pieces(node);
 }
 
     // AFTER the Object.values loop (pop):
