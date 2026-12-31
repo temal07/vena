@@ -14,6 +14,7 @@
  */
 import { argLanding, argTargets, SLOT_BASE } from "../engine";
 import { indexGraph } from "../query/graph";
+import { collectGarbage, TRACES_PER_COLLECTION } from "./memory";
 import { traverse } from "../query/traverse";
 import type { Binding, Graph, GraphEdge, GraphNode, Occurrence, ValueCall } from "../types";
 
@@ -63,6 +64,8 @@ export function functionValues(
             if (found === undefined) {
                 found = functionsOf(graph, index, start!, call.path, call.open === true);
                 memo.set(memoKey, found);
+                // Each trace's steps are thrown away at once; collected now and then.
+                if (memo.size % TRACES_PER_COLLECTION === 0) collectGarbage();
             }
             if (found.length === 0 || found.length > MAX_FUNCTIONS) {
                 next.push(call);

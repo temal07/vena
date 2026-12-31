@@ -13,6 +13,7 @@ import { allowsJsx, isProjectSource } from "./files";
 import { aliasCandidates, readPathsConfig } from "./config";
 import { resolveExportedName, resolveImport } from "./imports";
 import { functionValues } from "./function-values";
+import { collectGarbage } from "./memory";
 
 export { allowsJsx, isProjectSource } from "./files";
 export { aliasCandidates, parseJsonc } from "./config";
@@ -185,6 +186,7 @@ export async function analyse(projectDir: string): Promise<{
     fileTexts[absolutePath] = code;
   }
 
+  collectGarbage();
   // Step 2: for each file, for each import declaration, find the real
   // declaration in the source file and move the uses onto it.
   const analysedFiles = new Set(Object.keys(treeResults));
@@ -296,7 +298,7 @@ export async function analyse(projectDir: string): Promise<{
         deferredLandings.set(nodeId(binding.file, d.id), { fn: realDec, argIndex: d.argIndex, key: d.key });
       }
 
-      realDec.uses.push(...binding.uses);
+      for (const use of binding.uses) realDec.uses.push(use);
     }
   }
 
@@ -528,6 +530,7 @@ export async function analyse(projectDir: string): Promise<{
     }
   }
 
+  collectGarbage();
   // Step 3: move the declarations into a flat "nodes" array:
   // every declaration from every file, uses already attached.
   const graph: Graph = { root: projectDir, nodes: [], edges: [] };
@@ -564,10 +567,11 @@ export async function analyse(projectDir: string): Promise<{
         globalNodes.set(name, node);
         graph.nodes.push(node);
       }
-      node.uses.push(...binding.uses);
+      for (const use of binding.uses) node.uses.push(use);
     }
   }
 
+  collectGarbage();
   // Step 4: read the feeds stamped on each use: the use's owning declaration is
   // the thing being used, and use.feeds names the declaration that use flows into.
   // Draw an edge owning declaration -> fed declaration for each one, keeping
@@ -632,8 +636,10 @@ export async function analyse(projectDir: string): Promise<{
     const [only] = shapes;
     if (shapes.size === 1 && only !== "same") edge.shape = only;
   }
-  graph.edges.push(...edgesByKey.values());
+  // A loop, not `push(...)`: a large repo has more edges than a call has room for arguments.
+  for (const edge of edgesByKey.values()) graph.edges.push(edge);
 
+  collectGarbage();
   // Step 5: calls made through a value, now that the whole graph exists.
   functionValues(graph, Object.values(treeResults).flatMap((r) => r.valueCalls), (holder) => linkedImports.get(holder));
 
