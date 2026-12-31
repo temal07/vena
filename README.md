@@ -2,7 +2,7 @@
 
 Formerly named 'flowdata', it traces how data flows through a TypeScript/JavaScript codebase, and lets you trace any value forward or backward from the terminal.
 
-Run it in a project and vena parses every file, resolves scope, links uses to declarations across files (following re-exports and tsconfig `paths` aliases), and follows values as they flow from one variable into another. Then ask where any value came from, or where it ends up, and under what conditions.
+Run it in a project and vena parses every file, resolves scope, links uses to declarations across files (following re-exports and tsconfig `paths` aliases), and follows values as they flow from one variable into another. Then ask where any value came from, or where it ends up (including where it leaves your code: a log line, an email, a call into a package), and under what conditions.
 
 Pain point it solves: As the codebase for my project, Resurface, grew, it eventually became harder for me to create a mental map in my head of all the input/output data. With AI agents writing more and more of the code, that map gets lost faster. So, I started this project and am actively working on it.
 
@@ -16,7 +16,7 @@ Requires [Bun](https://bun.sh).
 git clone https://github.com/temal07/vena
 cd vena
 bun install
-bun link        # puts `vena` and `vena-trace` on your PATH
+bun link        # puts `vena`, `vena-trace` and `vena-map` on your PATH
 ```
 
 ## Usage
@@ -174,6 +174,22 @@ Values come from `bun test` for now. If your `package.json` has a `"test"` scrip
 | `--html FILE` | write that page to `FILE` instead of opening it |
 | `--values` | run your tests (`bun test`) and show the real values each step held |
 
+### 3. See the whole project: `vena-map` (experimental)
+
+```bash
+cd your-project
+vena-map            # in the terminal
+vena-map --open     # as a page in the browser
+```
+
+`vena-map` gives the broad picture instead of one value's trace:
+
+- **where things start**: a function of yours handed to outside code (a route handler, an event listener, a timer), or a file nothing imports;
+- **the functions each start goes through**;
+- **where data leaves your code**: calls into packages, Node or Bun, or the browser.
+
+It builds its picture when you run it and doesn't need `graph.json`. `--html FILE` writes the page somewhere instead of opening it, and `--tests` counts test files as part of the project.
+
 ## Does it help AI agents?
 
 The benchmark asked models to find every place a value flows to, on two open-source TypeScript repos (Hono and Outline). Each question was run 3 times with vena-trace available and 3 times without.
@@ -200,6 +216,7 @@ This is a small benchmark, built by the author, so treat it as early evidence. T
 | `src/scripts/engine/` | Walks one parsed file and records every declaration, every use, and which declarations each use feeds. `walk.ts` is the walk itself; `nodes/` has one handler per kind of syntax. |
 | `src/scripts/analyse/` | The project-wide pipeline: find the files, run the engine on each one, link imports across files, and build the graph. |
 | `src/scripts/query/` | `vena-trace`: reading the graph, resolving a target, the traversal, and the layouts: `plain.ts` for agents, and for people `view.ts` (what to show), drawn by `pretty.ts` in the terminal and `html.ts` in the browser. |
+| `src/scripts/map/` | `vena-map`: the broad map of a project (`build.ts`) and its page. |
 | `src/scripts/values/` | `--values`: which steps to watch, the probes (`instrument.ts`), the test-run preload that records values (`preload.ts`), and short previews of them. |
 | `src/scripts/flow.ts` | The `vena` command. |
 | [`src/tests/`](src/tests) | The test suite, by topic: `engine/` and `query/`, each with shared fixtures in `helpers.ts`. |
@@ -209,20 +226,22 @@ This is a small benchmark, built by the author, so treat it as early evidence. T
 ## Testing
 
 ```bash
-bun test ./src/tests
+bun run test
 ```
 
-Pass the path. A bare `bun test` also picks up the test files inside the benchmark repos under `bench/repos/`.
+That runs `bun test ./src/tests`. A bare `bun test` also picks up the test files inside the benchmark repos under `bench/repos/`.
 
 ## Status
 
 Early and under active development.
 
 **Works today:**
-- multi-file extraction, including JSX;
+- multi-file extraction of `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` and `.cjs`;
 - scope resolution with forward references;
 - cross-file import linking through re-export chains and tsconfig/jsconfig `paths` aliases;
 - data flow within and across functions (argument → parameter → return → call site), where each value comes back out only through the call it went in by;
+- calls into code vena can't read (a package, Node, the browser) whose result nothing uses, like `logger.warn(url)` or `await mailer.send({ to })`: the value ends at that call, so the trace shows where it leaves your code instead of stopping short;
+- JSX: `<Card title={t}>{body}</Card>` passes `t` to `Card`'s `title` and `body` to its `children`, across files, through spreads (`{...props}`), dotted names (`<Menu.Item>`) and components passed in as props. Built-in tags (`<div>`) call nothing. `createElement(Card, props)` from `react` counts as `<Card {...props} />`;
 - arrow functions, including ones that return an expression directly (`(x) => x.id`);
 - classes:
   - method calls resolved by receiver, where the receiver's class can be known;
@@ -248,6 +267,8 @@ Early and under active development.
 - `add` and `set` on something not known to be a Set or Map are a guess (`~inferred`), and so is any element read through a computed key (`obj[k]` could be any property).
 - `.length` and `.size` carry nothing, so a number computed from them (`end = s.length + 1`) isn't traced back to `s`.
 - Classes declared inside a function, and values that alias each other through a parameter (`fill(p)` writing into `p`).
+- Imports of another package in the same monorepo by its package name (`@acme/email/templates/invite`) aren't linked yet, only relative imports and tsconfig/jsconfig `paths` aliases.
+- JSX: a component from a package (`<Button>` from a UI library) is treated like any call into a package, so its props go where the element goes. A component wrapped in a call (`forwardRef(fn)`, `memo(fn)`) hides the function inside. In `createElement(C, props, child)`, children after the props don't reach `props.children` yet, and a project's own `jsxFactory` setting isn't read.
 
 **Next:**
 - real values from other test runners (Node, Vitest, Jest).
