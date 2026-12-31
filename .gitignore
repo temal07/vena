@@ -32,3 +32,10 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # Finder (MacOS) folder config
 .DS_Store
+
+# bench: open-model runner (key and private OpenCode home)
+bench/.openrouter-key
+bench/.opencode-home/
+
+# Session notes, kept on this machine
+HANDOFF.md

@@ -14,6 +14,7 @@ import { aliasCandidates, readPathsConfig, type PathsConfig } from "./config";
 import { readWorkspacePackages, workspaceCandidates, type WorkspaceMap } from "./workspaces";
 import { resolveExportedName, resolveImport } from "./imports";
 import { functionValues } from "./function-values";
+import { collectGarbage } from "./memory";
 
 export { allowsJsx, isProjectSource } from "./files";
 export { aliasCandidates, parseJsonc } from "./config";
@@ -123,7 +124,7 @@ export interface ProjectRecords {
  * }>}
  */
 export async function analyse(projectDir: string): Promise<Analysis> {
-  return linkProject(await readProject(projectDir));
+  return linkProject(await readProject(projectDir), collectGarbage);
 }
 
 /** Step 0: the project's source files and package.json files, as absolute paths. */
@@ -252,10 +253,16 @@ export async function readProject(projectDir: string): Promise<ProjectRecords> {
 
 /** Steps 2 to 5: link the files' records into one graph. It reads `records`
  *  and never writes into them (see `own` below), so the same records can be
- *  linked again. */
-export function linkProject(records: ProjectRecords): Analysis {
+ *  linked again.
+ *
+ *  `collect` runs between stages. A one-off build passes collectGarbage, which
+ *  keeps its peak memory down. A live graph doesn't: with every file's records
+ *  in memory each collection is slow, and on Cal they doubled the time to link
+ *  after an edit (1.5 s to 3.1 s). */
+export function linkProject(records: ProjectRecords, collect: () => void = () => {}): Analysis {
   const { projectDir, treeResults, fileTexts, skipped } = records;
   if (process.env.VENA_FREEZE) deepFreeze(treeResults);
+  collect();
 
   /** Lines per file, split once — `codeAt` is called for every occurrence of
    *  every edge, and re-splitting a large source each time is not free. */
@@ -422,7 +429,8 @@ export function linkProject(records: ProjectRecords): Analysis {
         deferredLandings.set(nodeId(binding.file, d.id), { fn: realDec, argIndex: d.argIndex, key: d.key });
       }
 
-      own(realDec).uses.push(...binding.uses);
+      const linked = own(realDec);
+      for (const use of binding.uses) linked.uses.push(use);
     }
   }
 
@@ -644,6 +652,7 @@ export function linkProject(records: ProjectRecords): Analysis {
     }));
   };
 
+  collect();
   // Step 3: move the declarations into a flat "nodes" array:
   // every declaration from every file, uses already attached.
   const graph: Graph = { root: projectDir, nodes: [], edges: [] };
@@ -682,7 +691,7 @@ export function linkProject(records: ProjectRecords): Analysis {
         globalNodes.set(name, node);
         graph.nodes.push(node);
       }
-      node.uses.push(...binding.uses);
+      for (const use of binding.uses) node.uses.push(use);
     }
   }
 
@@ -701,7 +710,7 @@ export function linkProject(records: ProjectRecords): Analysis {
     });
   }
 
-
+  collect();
   // Step 4: read the feeds stamped on each use: the use's owning declaration is
   // the thing being used, and use.feeds names the declaration that use flows into.
   // Draw an edge owning declaration -> fed declaration for each one, keeping
@@ -771,10 +780,12 @@ export function linkProject(records: ProjectRecords): Analysis {
     const [only] = shapes;
     if (shapes.size === 1 && only !== "same") edge.shape = only;
   }
-  graph.edges.push(...edgesByKey.values());
+  // A loop, not `push(...)`: a large repo has more edges than a call has room for arguments.
+  for (const edge of edgesByKey.values()) graph.edges.push(edge);
 
+  collect();
   // Step 5: calls made through a value, now that the whole graph exists.
-  functionValues(graph, Object.values(treeResults).flatMap((r) => r.valueCalls), (holder) => linkedImports.get(holder));
+  functionValues(graph, Object.values(treeResults).flatMap((r) => r.valueCalls), (holder) => linkedImports.get(holder), collect);
   pruneCallEnds(graph);
   // A function's params and slots hold its parameters' bindings, written out
   // again in full. Linking added to the parameter nodes, not the records, so

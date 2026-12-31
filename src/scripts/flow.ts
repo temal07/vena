@@ -47,11 +47,11 @@ const started = performance.now();
 const { graph, filesAnalysed, skipped, unlinkedImports } = await analyse(projectDir);
 // Left compact deliberately — indenting this graph costs ~45% more bytes
 // (16.2MB vs 11.2MB on this repo), and nothing reads it by eye. Use `jq . graph.json` when you do need to.
-const graphJson = JSON.stringify(graph);
-
-// Write the graph to a JSON file.
+// Written piece by piece, not as one `JSON.stringify(graph)`: on a large repo
+// that string is as big as the graph again, all held at once. The bytes are
+// the same either way.
 const outPath = resolve(process.cwd(), outArg ?? "graph.json");
-await Bun.write(outPath, graphJson);
+await writeJson(outPath, graph as unknown as Record<string, unknown>);
 const elapsed = performance.now() - started;
 console.log(`vena: analysed ${filesAnalysed} files in ${duration(elapsed)}.`);
 // Every skipped file is a hole in the graph. Saying so here is the whole point
@@ -90,3 +90,22 @@ if (inferredEdges > 0) {
 
 console.log(`vena: wrote graph to ${outPath}`);
 
+
+/** `JSON.stringify(value)` written to `path` one array item at a time. */
+async function writeJson(path: string, value: Record<string, unknown>): Promise<void> {
+    const sink = Bun.file(path).writer({ highWaterMark: 1 << 20 });
+    sink.write("{");
+    let first = true;
+    for (const [key, v] of Object.entries(value)) {
+        const one = Array.isArray(v) ? undefined : JSON.stringify(v);
+        if (!Array.isArray(v) && one === undefined) continue;   // skipped, as stringify does
+        sink.write(`${first ? "" : ","}${JSON.stringify(key)}:`);
+        first = false;
+        if (!Array.isArray(v)) { sink.write(one!); continue; }
+        sink.write("[");
+        for (let i = 0; i < v.length; i++) sink.write(`${i > 0 ? "," : ""}${JSON.stringify(v[i]) ?? "null"}`);
+        sink.write("]");
+    }
+    sink.write("}");
+    await sink.end();
+}

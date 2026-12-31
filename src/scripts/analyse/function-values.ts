@@ -24,6 +24,7 @@ import { argLanding, argTargets, SLOT_BASE, strongerShape } from "../engine";
 import { relative } from "node:path";
 import { indexGraph } from "../query/graph";
 import { isTestFile } from "./files";
+import { TRACES_PER_COLLECTION } from "./memory";
 import { traverse } from "../query/traverse";
 import type { Binding, Graph, GraphEdge, GraphNode, Occurrence, ValueCall } from "../types";
 
@@ -43,6 +44,8 @@ export function functionValues(
     graph: Graph,
     calls: ValueCall[],
     realOf: (holder: Binding) => Binding | undefined,
+    /** Called now and then to free what the traces leave behind (see linkProject). */
+    collect: () => void = () => {},
 ): { resolved: number; unresolved: number } {
     const calledFrom = calleeEdges(graph, calls, realOf);
     let pending = calls;
@@ -77,6 +80,8 @@ export function functionValues(
             if (found === undefined) {
                 found = functionsOf(graph, index, start!, call.path, call.open === true);
                 memo.set(memoKey, found);
+                // Each trace's steps are thrown away at once; collected now and then.
+                if (memo.size % TRACES_PER_COLLECTION === 0) collect();
             }
             const reaches = withinReach(graph.root, call, found);
             if (reaches.length === 0) {

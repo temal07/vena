@@ -21,6 +21,16 @@ Options for `run.ts`: `--trials 3` (runs per question per condition; agents vary
 
 **Cost:** runs use your Claude Code login (`ANTHROPIC_API_KEY` is removed for these runs). 30 questions × 2 conditions × 3 trials = 180 runs. Try one question with `--only` first to see what a run costs on your model.
 
+## Open models
+
+`run-open.ts` runs the same questions on open models: OpenCode drives a model on OpenRouter, with the same tools (read, grep, glob, plus `vena-trace` only in the vena condition) and the same prompt (`prompts.ts`). Results go in the same format, so `score.ts` scores them unchanged.
+
+1. Put your OpenRouter key in `bench/.openrouter-key` (one line, git-ignored), or set `OPENROUTER_API_KEY`.
+2. `bun bench/run-open.ts --model openrouter/z-ai/glm-5.3 --questions bench/questions-deep.json --trials 3`
+3. `bun bench/score.ts <run name> --questions bench/questions-deep.json`
+
+OpenCode runs with a clean environment and its own home folder, so it can't see other keys, logins or settings on the machine. It stops starting new runs once the total cost passes `--max-spend` (default $15). One difference from Claude Code: OpenCode can't enforce a JSON answer, so the model is asked to end with one, and a run without it counts as failed.
+
 ## Writing questions
 
 ```json
