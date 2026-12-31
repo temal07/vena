@@ -209,6 +209,21 @@ claude mcp add vena -- vena-mcp "$PWD/graph.json"
 
 Without `bun link`, point at the file instead: `claude mcp add vena -- bun /path/to/vena/src/scripts/mcp/server.ts "$PWD/graph.json"`. The server is added for this project only (Claude Code's default `local` scope); pass `-s user` to `claude mcp add` to have it everywhere, but the graph is still one project's. Run `vena` again after big changes so the graph stays current; the server reads the file on every call, so there's no need to restart it.
 
+#### A graph that keeps up with edits: `--live`
+
+While agents are editing, a graph file is out of date after the first save. With `--live` there is no file and nothing to rebuild:
+
+```bash
+cd your-project
+claude mcp add vena -- vena-mcp --live "$PWD"
+```
+
+- Every answer includes every edit saved before the question, whoever made it. All agents working in the same folder share one graph, held by one background process, which ends after 30 minutes without a question.
+- Each answer starts with how current it is: `vena: live graph, with every edit saved up to 14:03:22.`
+- A file that doesn't parse, because someone is halfway through writing it, keeps its last good version, and the answer names it as stale.
+- On Cal (about 5,000 files) the first answer takes about 10 s, one right after an edit about 2 s, and one with nothing changed about 0.1 s. The process holds about 2 GB there.
+- Agents in separate git worktrees are in separate folders, so each worktree has its own graph.
+
 ## Does it help AI agents?
 
 The benchmark asked models to find every place a value flows to, on two open-source TypeScript repos (Hono and Outline). Each question was run 3 times with vena-trace available and 3 times without.
@@ -235,10 +250,12 @@ This is a small benchmark, built by the author, so treat it as early evidence. T
 | `src/scripts/engine/` | Walks one parsed file and records every declaration, every use, and which declarations each use feeds. `walk.ts` is the walk itself; `nodes/` has one handler per kind of syntax. |
 | `src/scripts/analyse/` | The project-wide pipeline: find the files, run the engine on each one, link imports across files, and build the graph. |
 | `src/scripts/query/` | `vena-trace`: reading the graph, resolving a target, the traversal, and the layouts: `plain.ts` for agents, and for people `view.ts` (what to show), drawn by `pretty.ts` in the terminal and `html.ts` in the browser. |
+| `src/scripts/mcp/` | `vena-mcp`: the MCP server (`server.ts`). |
+| `src/scripts/live/` | The graph behind `vena-mcp --live`: keeping it current (`project.ts`), the background process that holds it (`server.ts`), and how agents find that process (`client.ts`, `address.ts`). |
 | `src/scripts/map/` | `vena-map`: the broad map of a project (`build.ts`) and its page. |
 | `src/scripts/values/` | `--values`: which steps to watch, the probes (`instrument.ts`), the test-run preload that records values (`preload.ts`), and short previews of them. |
 | `src/scripts/flow.ts` | The `vena` command. |
-| [`src/tests/`](src/tests) | The test suite, by topic: `engine/` and `query/`, each with shared fixtures in `helpers.ts`. |
+| [`src/tests/`](src/tests) | The test suite, by topic; `engine/` and `query/` have shared fixtures in `helpers.ts`. |
 | [`bench/`](bench/README.md) | The agent benchmark: questions, answer keys, runner and scorer. |
 | [`src/mds/`](src/mds) | Project docs: [`NOTES.md`](src/mds/NOTES.md) (living dev notes: feature status, known gaps, decisions), [`ARCHITECTURE.md`](src/mds/ARCHITECTURE.md), [`BENCHMARK.md`](src/mds/BENCHMARK.md) and [`CLAUDE.md`](src/mds/CLAUDE.md). |
 
@@ -257,10 +274,10 @@ Early and under active development.
 **Works today:**
 - multi-file extraction of `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs` and `.cjs`;
 - scope resolution with forward references;
-- cross-file import linking through re-export chains and tsconfig/jsconfig `paths` aliases;
+- cross-file import linking through re-export chains, tsconfig/jsconfig `paths` aliases, and package names in the same monorepo (`@acme/email/templates/invite`), read from each `package.json`;
 - data flow within and across functions (argument → parameter → return → call site), where each value comes back out only through the call it went in by;
 - calls into code vena can't read (a package, Node, the browser) whose result nothing uses, like `logger.warn(url)` or `await mailer.send({ to })`: the value ends at that call, so the trace shows where it leaves your code instead of stopping short;
-- JSX: `<Card title={t}>{body}</Card>` passes `t` to `Card`'s `title` and `body` to its `children`, across files, through spreads (`{...props}`), dotted names (`<Menu.Item>`) and components passed in as props. Built-in tags (`<div>`) call nothing. `createElement(Card, props)` from `react` counts as `<Card {...props} />`;
+- JSX: `<Card title={t}>{body}</Card>` passes `t` to `Card`'s `title` and `body` to its `children`, across files, through spreads (`{...props}`), dotted names (`<Menu.Item>`) and components passed in as props. Built-in tags (`<div>`) call nothing. `createElement(Card, props, child)` from `react` counts as `<Card {...props}>{child}</Card>`;
 - arrow functions, including ones that return an expression directly (`(x) => x.id`);
 - classes:
   - method calls resolved by receiver, where the receiver's class can be known;
@@ -270,12 +287,14 @@ Early and under active development.
   - all of the above for classes imported from other files;
 - plain objects: a value written onto one (`o.k = v`) is stored in it, including objects whose type is imported, and objects imported from another file;
 - functions passed around as values: a call through an object (`handlers.onSave(x)`, `handlers[k](x)`), a callback parameter (`f(v)`), a field (`this.handler(v)`) or a function another one returned reaches the functions that can be there (marked `~inferred` when there is more than one);
+- functions wrapped by a package (`memo(fn)`, `forwardRef(fn)`, `useCallback(fn)`): using the result is taken to call the function inside, always marked `~inferred`;
 - what arrives at each step (the value itself, a property of it, the value stored inside something, or a call's result), and which property;
 - values inside objects, followed by property path: a value stored at `o.auth.url` comes back out only through a read of `.auth.url` (or of `o` as a whole), through destructuring (`const { url } = …`), spreads (`{ ...{ k: v } }`), returns (`return o.auth`) and returned objects (`return { auth }`), up to 4 properties deep;
 - collections: a value put into an array, Set or Map (`push`, `add`, `set`, an array literal) comes back out as an element (`xs[i]`, `get`, `pop`, `for…of`, `map`/`forEach`, `[a, b] = xs`); an array literal keeps each element at its position; `.length`, `.size` and checks (`has`, `includes`, `indexOf`) carry none of the value;
 - promises: `p.then(cb)` hands p's value to an inline `cb`, and gives back what `cb` returns; `.catch` and `.finally` pass the value on;
 - the conditions a value moves under (`if`, `&&`, early returns), kept apart from the values themselves: in `return x ? a : b`, `x` only decides which one comes back;
 - forward and backward tracing with `vena-trace`: a readable layout and a flow diagram in the browser for people, and a plain layout for agents;
+- the same answers as MCP tools (`vena-mcp`), from a graph file or a live graph that keeps up with edits;
 - the real values each step held when your tests ran (`--values`, with `bun test`).
 
 **Not yet:**
@@ -286,8 +305,9 @@ Early and under active development.
 - `add` and `set` on something not known to be a Set or Map are a guess (`~inferred`), and so is any element read through a computed key (`obj[k]` could be any property).
 - `.length` and `.size` carry nothing, so a number computed from them (`end = s.length + 1`) isn't traced back to `s`.
 - Classes declared inside a function, and values that alias each other through a parameter (`fill(p)` writing into `p`).
-- Imports of another package in the same monorepo by its package name (`@acme/email/templates/invite`) aren't linked yet, only relative imports and tsconfig/jsconfig `paths` aliases.
-- JSX: a component from a package (`<Button>` from a UI library) is treated like any call into a package, so its props go where the element goes. A component wrapped in a call (`forwardRef(fn)`, `memo(fn)`) hides the function inside. In `createElement(C, props, child)`, children after the props don't reach `props.children` yet, and a project's own `jsxFactory` setting isn't read.
+- In a monorepo, a package that only points at its build output (`dist/`) isn't linked to its source, and `paths` aliases are read from the project's root tsconfig only, not from each package's own.
+- JSX: a component from a package (`<Button>` from a UI library) is treated like any call into a package, so its props go where the element goes. A `ref` passed to a `forwardRef` component doesn't reach the function's `ref` parameter. A project's own `jsxFactory` setting isn't read.
+- A package function that takes a function but doesn't return a wrapper of it (`createMcpHandler(setup)`) is guessed wrong; those steps are `~inferred`, so `--strict` leaves them out.
 
 **Next:**
 - real values from other test runners (Node, Vitest, Jest).

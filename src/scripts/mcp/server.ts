@@ -1,22 +1,30 @@
 #!/usr/bin/env bun
 /**
  * vena-mcp: Vena as two MCP tools, vena_find (a question in plain words) and
- * vena_trace (an address). Each runs the vena-trace CLI next to this file and
- * returns its plain output, with mentions of the shell command renamed to the
- * tools. Speaks MCP's JSON-RPC over stdin/stdout, one message per line, and
- * needs no MCP library.
+ * vena_trace (an address). Each returns vena-trace's plain output, with
+ * mentions of the shell command renamed to the tools. The graph is either a
+ * file, read by the vena-trace CLI next to this file, or with --live the
+ * folder's live graph, which keeps up with edits (see ../live). Speaks MCP's
+ * JSON-RPC over stdin/stdout, one message per line, and needs no MCP library.
  *
  *   vena-mcp [graph.json]      (default: ./graph.json, written by `vena`)
+ *   vena-mcp --live [folder]   (default: the current folder; no graph.json needed)
  */
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import { askLive } from "../live/client";
+import { LIVE_GRAPH } from "../live/server";
 import { DEFAULT_DEPTH, DEFAULT_MAX } from "../query/graph";
 
-const USAGE = "usage: vena-mcp [graph.json]  (default: ./graph.json; build one with `vena` first)";
+const USAGE = "usage: vena-mcp [graph.json]  (default: ./graph.json; build one with `vena` first)\n" +
+  "       vena-mcp --live [folder]  (default: the current folder; the graph keeps up with edits)";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) { console.log(USAGE); process.exit(0); }
-const GRAPH = resolve(process.argv[2] ?? "graph.json");
-if (!existsSync(GRAPH)) { console.error(`vena-mcp: no graph at ${GRAPH}\n${USAGE}`); process.exit(1); }
+/** The folder whose live graph to ask, with --live. */
+const LIVE = process.argv[2] === "--live" ? resolve(process.argv[3] ?? ".") : undefined;
+if (LIVE && !(existsSync(LIVE) && statSync(LIVE).isDirectory())) { console.error(`vena-mcp: no folder at ${LIVE}\n${USAGE}`); process.exit(1); }
+const GRAPH = LIVE ? LIVE_GRAPH : resolve(process.argv[2] ?? "graph.json");
+if (!LIVE && !existsSync(GRAPH)) { console.error(`vena-mcp: no graph at ${GRAPH}\n${USAGE}`); process.exit(1); }
 const CLI = resolve(import.meta.dir, "../query/cli.ts");
 
 /** Optional arguments both tools take, passed to the CLI's flags of the same names. */
@@ -78,15 +86,26 @@ function flagsOf(args: Record<string, unknown>): string[] {
   ];
 }
 
-/** Runs the CLI and words its output for the tools instead of the shell command. */
-function run(target: string, flags: string[]): { text: string; failed: boolean } {
+/** What vena-trace says about a target, worded for the tools instead of the shell command. */
+async function run(target: string, flags: string[]): Promise<{ text: string; failed: boolean }> {
+  if (LIVE) {
+    try {
+      const { text, failed } = await askLive(LIVE, { target, flags }, TIMEOUT_MS);
+      return { text: worded(text), failed };
+    } catch (error) {
+      return { text: `vena: ${(error as Error).message}`, failed: true };
+    }
+  }
   const out = Bun.spawnSync([process.execPath, CLI, target, GRAPH, "--plain", ...flags], { env: { ...process.env, NO_COLOR: "1" }, timeout: TIMEOUT_MS });
   if (out.exitedDueToTimeout) return { text: `vena: the trace took over ${TIMEOUT_MS / 1000} s and was stopped. Try a lower depth or max.`, failed: true };
-  const raw = `${out.stdout.toString()}${out.stderr.toString()}`;
+  return { text: worded(`${out.stdout.toString()}${out.stderr.toString()}`), failed: out.exitCode !== 0 };
+}
+
+function worded(raw: string): string {
   // The CLI writes a path with a space in quotes in some lines and bare in others.
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const graph = `(?:${escape(GRAPH)}|${escape(JSON.stringify(GRAPH))})`;
-  const text = raw
+  return raw
     .replace(new RegExp(`→ vena-trace (\\S+) ${graph}((?: --\\w+)*)`, "g"), (_, address: string, flags: string) =>
       `→ vena_trace address: ${address}${flags.includes("--back") ? ", back: true" : ""}`)
     .replace(/Run the command under the one you mean/g, "Call vena_trace with the address under the one you mean")
@@ -94,8 +113,8 @@ function run(target: string, flags: string[]): { text: string; failed: boolean }
     .replace(new RegExp(`For the whole trace: vena-trace (\\S+) ${graph}((?: --\\w+)*)`, "g"), (_, address: string, flags: string) =>
       `For the whole trace: vena_trace address: ${address}${flags.includes("--back") ? ", back: true" : ""}`)
     .replace(/raise it with --(depth|max) N/g, "raise it with $1: N")
-    .replace(/^vena-trace: /gm, "vena: ");
-  return { text, failed: out.exitCode !== 0 };
+    .replace(/^vena-trace: /gm, "vena: ")
+    .replaceAll(LIVE_GRAPH, "the live graph");
 }
 
 const send = (message: object) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -132,7 +151,7 @@ for await (const chunk of Bun.stdin.stream()) {
         reply(id, { content: [{ type: "text", text: `vena: ${problem}.` }], isError: true });
         continue;
       }
-      const { text, failed } = run(target, flagsOf(args));
+      const { text, failed } = await run(target, flagsOf(args));
       reply(id, { content: [{ type: "text", text }], isError: failed });
     } else if (method === "ping") {
       reply(id, {});

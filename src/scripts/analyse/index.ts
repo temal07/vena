@@ -10,8 +10,8 @@ import type { Binding, ForeignReceiver, Graph, GraphEdge, GraphNode, Guard, Occu
 import { DATA_GLOBALS } from "../globals";
 import { dirname, isAbsolute, join, relative, resolve } from "path";
 import { allowsJsx, isProjectSource, isTestFile } from "./files";
-import { aliasCandidates, readPathsConfig } from "./config";
-import { readWorkspacePackages, workspaceCandidates } from "./workspaces";
+import { aliasCandidates, readPathsConfig, type PathsConfig } from "./config";
+import { readWorkspacePackages, workspaceCandidates, type WorkspaceMap } from "./workspaces";
 import { resolveExportedName, resolveImport } from "./imports";
 import { functionValues } from "./function-values";
 
@@ -30,14 +30,7 @@ type Feed = NonNullable<Use["feeds"]>[number];
  */
 const MAX_SNIPPET = 200;
 
-/**
- * A declaration's file+start is unique, so it doubles as a stable node id
- * for edges (feeds targets are stamped with the same file+start).
- * 
- * @param {string} file: the file it takes in
- * @param {number} start: start number (unique for each node)
- * @returns {string} a string combining the file and start position (number)
- */
+/** Freezes a file's records (VENA_FREEZE=1), so a write into them throws. */
 function deepFreeze(value: unknown, seen = new Set<unknown>()): void {
   if (value === null || typeof value !== "object" || seen.has(value)) return;
   seen.add(value);
@@ -57,6 +50,14 @@ function copyReturn(r: NonNullable<Binding["returns"]>[number]): NonNullable<Bin
   };
 }
 
+/**
+ * A declaration's file+start is unique, so it doubles as a stable node id
+ * for edges (feeds targets are stamped with the same file+start).
+ * 
+ * @param {string} file: the file it takes in
+ * @param {number} start: start number (unique for each node)
+ * @returns {string} a string combining the file and start position (number)
+ */
 function nodeId(file: string, start: number): string {
   return `${file}:${start}`;
 }
@@ -125,12 +126,8 @@ export async function analyse(projectDir: string): Promise<Analysis> {
   return linkProject(await readProject(projectDir));
 }
 
-/** Steps 0 and 1: find the project's files, then read and walk each one. */
-export async function readProject(projectDir: string): Promise<ProjectRecords> {
-  // keep each file's source around so edge clicks can show the actual code
-  // at the use site, not just a file:line reference.
-  const fileTexts: Record<string, string> = {};
-
+/** Step 0: the project's source files and package.json files, as absolute paths. */
+export async function listProject(projectDir: string): Promise<{ sourcePaths: string[], packageJsonPaths: string[] }> {
   // package.json rides along in the same scan: the workspace resolver needs
   // every one of them, and a second walk of the tree would cost more than
   // the whole scan does on a repo with node_modules installed.
@@ -151,21 +148,28 @@ export async function readProject(projectDir: string): Promise<ProjectRecords> {
     if (file === "package.json" || file.endsWith("/package.json")) packageJsonPaths.push(resolve(projectDir, file));
     else sourcePaths.push(resolve(projectDir, file));
   }
-  const projectFiles = new Set(sourcePaths);
+  return { sourcePaths, packageJsonPaths };
+}
 
-  // Gap 22: teach the walker this project's own specifier vocabulary. Without
-  // it every aliased import is read as a package and skipped, which on a repo
-  // that uses them is not an edge case — it was a third of all in-project
-  // imports on excalidraw, and each one hid a whole subtree.
-  const pathsConfig = await readPathsConfig(projectDir);
+/**
+ * What a specifier means in this project: which file, or which package. It
+ * depends on the whole project, not only the importing file: which files
+ * exist, and what tsconfig and every package.json say.
+ *
+ * Gap 22: teach the walker this project's own specifier vocabulary. Without
+ * it every aliased import is read as a package and skipped, which on a repo
+ * that uses them is not an edge case — it was a third of all in-project
+ * imports on excalidraw, and each one hid a whole subtree.
+ *
+ * Workspace packages: a monorepo's packages import each other by the
+ * name in their package.json, which reads as a dependency unless something
+ * says otherwise — 42% of Documenso's imports were these, and every edge
+ * between its packages was missing.
+ */
+export function specifierResolver(projectFiles: Set<string>, pathsConfig: PathsConfig, workspaces: WorkspaceMap): SpecifierResolver {
   const usesAliases = Object.keys(pathsConfig.paths).length > 0;
-  // Workspace packages: a monorepo's packages import each other by the
-  // name in their package.json, which reads as a dependency unless something
-  // says otherwise — 42% of Documenso's imports were these, and every edge
-  // between its packages was missing.
-  const workspaces = await readWorkspacePackages(packageJsonPaths);
   const firstReal = (candidates: string[]) => candidates.find((candidate) => resolveImport(candidate, projectFiles));
-  const resolveSpecifier: SpecifierResolver = usesAliases || workspaces.size
+  return usesAliases || workspaces.size
     ? (raw, importerFile) => {
         if (raw.startsWith(".")) return resolve(dirname(importerFile), raw);
         // tsconfig `paths` first: it is the project saying outright what a
@@ -189,6 +193,27 @@ export async function readProject(projectDir: string): Promise<ProjectRecords> {
         return aliased[0] ?? raw;
       }
     : relativeSpecifierResolver;
+}
+
+/** Parses one file. Throws when it can't be parsed. */
+export function parseSource(path: string, code: string) {
+  return parse(code, { loc: true, range: true, jsx: allowsJsx(path) });
+}
+
+/** A skipped file's entry: the parser's first line of complaint. */
+export function skippedFile(file: string, error: unknown): { file: string, reason: string } {
+  return { file, reason: String((error as Error).message).split("\n")[0]! };
+}
+
+/** Steps 0 and 1: find the project's files, then read and walk each one. */
+export async function readProject(projectDir: string): Promise<ProjectRecords> {
+  const { sourcePaths, packageJsonPaths } = await listProject(projectDir);
+  const resolveSpecifier = specifierResolver(
+    new Set(sourcePaths), await readPathsConfig(projectDir), await readWorkspacePackages(packageJsonPaths));
+
+  // keep each file's source around so edge clicks can show the actual code
+  // at the use site, not just a file:line reference.
+  const fileTexts: Record<string, string> = {};
 
   // Step 1: parse + walk every file in the project.
   const treeResults: Record<string, Results> = {};
@@ -208,9 +233,9 @@ export async function readProject(projectDir: string): Promise<ProjectRecords> {
     // graph, and a hole nobody is told about is worse than one they are.
     let tree;
     try {
-      tree = parse(code, { loc: true, range: true, jsx: allowsJsx(absolutePath) });
+      tree = parseSource(absolutePath, code);
     } catch (error) {
-      skipped.push({ file: absolutePath, reason: String((error as Error).message).split("\n")[0]! });
+      skipped.push(skippedFile(absolutePath, error));
       continue;
     }
 
