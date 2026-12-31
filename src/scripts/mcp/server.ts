@@ -10,6 +10,7 @@
  */
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { DEFAULT_DEPTH, DEFAULT_MAX } from "../query/graph";
 
 const USAGE = "usage: vena-mcp [graph.json]  (default: ./graph.json; build one with `vena` first)";
 
@@ -17,6 +18,14 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) { console.lo
 const GRAPH = resolve(process.argv[2] ?? "graph.json");
 if (!existsSync(GRAPH)) { console.error(`vena-mcp: no graph at ${GRAPH}\n${USAGE}`); process.exit(1); }
 const CLI = resolve(import.meta.dir, "../query/cli.ts");
+
+/** Optional arguments both tools take, passed to the CLI's flags of the same names. */
+const OPTIONS = {
+  back: { type: "boolean", description: "true: where the value comes from. Default: where it goes." },
+  depth: { type: "integer", minimum: 1, description: `Most hops to follow (default ${DEFAULT_DEPTH}). Raise it when the trace says branches stopped at the depth limit.` },
+  max: { type: "integer", minimum: 1, description: `Most steps to print (default ${DEFAULT_MAX}). Raise it when the trace says it was truncated.` },
+  tests: { type: "boolean", description: "true: show steps into test files instead of folding them into a count." },
+};
 
 const TOOLS = [
   {
@@ -31,7 +40,7 @@ const TOOLS = [
       type: "object",
       properties: {
         question: { type: "string", description: "The starting value in plain words: what it is and where it is." },
-        back: { type: "boolean", description: "true: where the value comes from. Default: where it goes." },
+        ...OPTIONS,
       },
       required: ["question"],
     },
@@ -48,25 +57,43 @@ const TOOLS = [
       type: "object",
       properties: {
         address: { type: "string", description: "file:line:name, file:name or file:line" },
-        back: { type: "boolean", description: "true: where the value comes from. Default: where it goes." },
+        ...OPTIONS,
       },
       required: ["address"],
     },
   },
 ];
 
+/** A trace that takes longer than this is stopped, so one call can't hold up the rest. */
+const TIMEOUT_MS = 120_000;
+
+/** The CLI's flags for a call's optional arguments. Numbers that aren't whole and positive are left out. */
+function flagsOf(args: Record<string, unknown>): string[] {
+  const count = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value > 0;
+  return [
+    ...(args.back === true ? ["--back"] : []),
+    ...(count(args.depth) ? ["--depth", String(args.depth)] : []),
+    ...(count(args.max) ? ["--max", String(args.max)] : []),
+    ...(args.tests === true ? ["--tests"] : []),
+  ];
+}
+
 /** Runs the CLI and words its output for the tools instead of the shell command. */
-function run(target: string, back: boolean): { text: string; failed: boolean } {
-  const out = Bun.spawnSync([process.execPath, CLI, target, GRAPH, "--plain", ...(back ? ["--back"] : [])], { env: { ...process.env, NO_COLOR: "1" } });
+function run(target: string, flags: string[]): { text: string; failed: boolean } {
+  const out = Bun.spawnSync([process.execPath, CLI, target, GRAPH, "--plain", ...flags], { env: { ...process.env, NO_COLOR: "1" }, timeout: TIMEOUT_MS });
+  if (out.exitedDueToTimeout) return { text: `vena: the trace took over ${TIMEOUT_MS / 1000} s and was stopped. Try a lower depth or max.`, failed: true };
   const raw = `${out.stdout.toString()}${out.stderr.toString()}`;
-  const graph = GRAPH.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // The CLI writes a path with a space in quotes in some lines and bare in others.
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const graph = `(?:${escape(GRAPH)}|${escape(JSON.stringify(GRAPH))})`;
   const text = raw
     .replace(new RegExp(`→ vena-trace (\\S+) ${graph}((?: --\\w+)*)`, "g"), (_, address: string, flags: string) =>
       `→ vena_trace address: ${address}${flags.includes("--back") ? ", back: true" : ""}`)
     .replace(/Run the command under the one you mean/g, "Call vena_trace with the address under the one you mean")
     .replace(/To trace another, run the command under it\./g, "To trace another, call vena_trace with its address.")
-    .replace(new RegExp(`For the whole trace: vena-trace (\\S+) ${graph}((?: --\\w+)*)`, "g"), (_, address: string) => `For the whole trace: vena_trace address: ${address}`)
-    .replace(/run vena-trace on its address/g, "call vena_trace on its address")
+    .replace(new RegExp(`For the whole trace: vena-trace (\\S+) ${graph}((?: --\\w+)*)`, "g"), (_, address: string, flags: string) =>
+      `For the whole trace: vena_trace address: ${address}${flags.includes("--back") ? ", back: true" : ""}`)
+    .replace(/raise it with --(depth|max) N/g, "raise it with $1: N")
     .replace(/^vena-trace: /gm, "vena: ");
   return { text, failed: out.exitCode !== 0 };
 }
@@ -75,8 +102,9 @@ const send = (message: object) => process.stdout.write(`${JSON.stringify(message
 const reply = (id: unknown, result: object) => send({ jsonrpc: "2.0", id, result });
 
 let buffer = "";
+const decoder = new TextDecoder();
 for await (const chunk of Bun.stdin.stream()) {
-  buffer += new TextDecoder().decode(chunk);
+  buffer += decoder.decode(chunk, { stream: true });
   let newline: number;
   while ((newline = buffer.indexOf("\n")) >= 0) {
     const line = buffer.slice(0, newline).trim();
@@ -92,12 +120,19 @@ for await (const chunk of Bun.stdin.stream()) {
       reply(id, { tools: TOOLS });
     } else if (method === "tools/call") {
       const args = params?.arguments ?? {};
-      const target = params?.name === "vena_find" ? String(args.question ?? "") : params?.name === "vena_trace" ? String(args.address ?? "") : "";
-      if (!target) {
-        reply(id, { content: [{ type: "text", text: `vena: ${params?.name === "vena_trace" ? "an address" : "a question"} is required.` }], isError: true });
+      if (params?.name !== "vena_find" && params?.name !== "vena_trace") {
+        send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });
         continue;
       }
-      const { text, failed } = run(target, args.back === true);
+      const what = params.name === "vena_trace" ? "an address" : "a question";
+      const target = String((params.name === "vena_trace" ? args.address : args.question) ?? "").trim();
+      // A leading "-" would reach the CLI as one of its flags, not as the target.
+      const problem = !target ? `${what} is required` : target.startsWith("-") ? `${what} can't start with "-"` : "";
+      if (problem) {
+        reply(id, { content: [{ type: "text", text: `vena: ${problem}.` }], isError: true });
+        continue;
+      }
+      const { text, failed } = run(target, flagsOf(args));
       reply(id, { content: [{ type: "text", text }], isError: failed });
     } else if (method === "ping") {
       reply(id, {});

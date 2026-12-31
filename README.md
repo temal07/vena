@@ -197,7 +197,7 @@ It builds its picture when you run it and doesn't need `graph.json`. `--html FIL
 - **`vena_find`**: a question in plain words, like "the 'amount' argument of 'Invoice.charge'". It lists the best matches with their addresses and traces the first when it's clearly ahead.
 - **`vena_trace`**: an address (`file:line:name`, `file:name` or `file:line`), traced the same way `vena-trace` does.
 
-Both take `back: true` to ask where a value comes from. Under the hood each runs `vena-trace --plain`, so the answers are the same as on the command line.
+Both take `back: true` to ask where a value comes from, and `depth`, `max` and `tests` like the flags of the same names. Under the hood each runs `vena-trace --plain`, so the answers are the same as on the command line.
 
 To set it up, build a graph of your project, then add the server from that project's folder:
 

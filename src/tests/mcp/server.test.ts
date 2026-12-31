@@ -88,16 +88,43 @@ test("vena-mcp answers initialize, tools/list and a call of each tool", async ()
     expect(back.content[0].text).toContain("process.argv");
 });
 
-test("vena-mcp reports a missing argument and an unknown method", async () => {
+test("vena-mcp reports a missing argument, an unknown tool and an unknown method", async () => {
     const { replies } = await session([
         call(1, "vena_trace", {}),
         { jsonrpc: "2.0", id: 2, method: "resources/list" },
         { jsonrpc: "2.0", id: 3, method: "ping" },
+        call(4, "nope", { question: "x" }),
+        // Would reach the CLI as its own flag.
+        call(5, "vena_trace", { address: "--values" }),
     ]);
     expect(replies.get(1).result.isError).toBe(true);
     expect(replies.get(1).result.content[0].text).toBe("vena: an address is required.");
     expect(replies.get(2).error.code).toBe(-32601);
     expect(replies.get(3).result).toEqual({});
+    expect(replies.get(4).error).toEqual({ code: -32602, message: "Unknown tool: nope" });
+    expect(replies.get(5).result.isError).toBe(true);
+    expect(replies.get(5).result.content[0].text).toBe(`vena: an address can't start with "-".`);
+});
+
+test("vena-mcp passes depth on, and its hints name the tool's arguments", async () => {
+    const { replies } = await session([
+        call(1, "vena_trace", { address: "util.ts:raw", depth: 1 }),
+        call(2, "vena_trace", { address: "util.ts:raw", depth: 30 }),
+    ]);
+    const short = replies.get(1).result.content[0].text;
+    expect(short).toContain("stopped at the depth limit — raise it with depth: N");
+    expect(short).not.toContain("--depth");
+    expect(short).not.toContain("console.log");
+    expect(replies.get(2).result.content[0].text).toContain("console.log() [call] (main.ts:3)");
+});
+
+test("vena-mcp rewrites the commands when the graph's path has a space", async () => {
+    const spaced = join(dir, "with space", "graph.json");
+    await Bun.write(spaced, await Bun.file(graphPath).text());
+    const { replies } = await session([call(1, "vena_find", { question: "the 'raw' parameter of 'clean'", back: true })], [spaced]);
+    const text = replies.get(1).result.content[0].text;
+    expect(text).toContain("→ vena_trace address: util.ts:1:raw, back: true");
+    expect(text).not.toContain("vena-trace ");
 });
 
 test("vena-mcp reads ./graph.json by default and explains when there is none", async () => {
