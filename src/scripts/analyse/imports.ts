@@ -74,6 +74,12 @@ export function resolveImport(base: string, files: Set<string>) : string | undef
  *
  * `seen` is not optional: `export *` cycles between two barrels are ordinary in
  * real projects, and without it the first one hangs the analysis.
+ *
+ * `packages`, when given, collects every package specifier the search was
+ * forwarded into and could not follow. A barrel like
+ * `export { Button } from "react-email"` publishes a name whose declaration is
+ * a dependency's: no declaration is the right answer, and the caller needs
+ * this to tell that apart from a name the project really failed to find.
  */
 /** A method or an instance field: on a class, never in any module's scope. */
 const isClassMember = (declaration: Binding) => declaration.methodOf !== undefined || declaration.fieldOf !== undefined;
@@ -84,6 +90,7 @@ export function resolveExportedName(
   treeResults: Record<string, Results>,
   analysedFiles: Set<string>,
   seen: Set<string>,
+  packages?: Set<string>,
 ): Binding | undefined {
   // A namespace import binds the whole module object, not one declaration.
   // Reaching the members would mean resolving `ns.foo` at each use site, which
@@ -109,7 +116,9 @@ export function resolveExportedName(
   const follow = (source: string | undefined, wanted: string) => {
     if (!source) return undefined;
     const next = resolveImport(source, analysedFiles);
-    return next ? resolveExportedName(next, wanted, treeResults, analysedFiles, seen) : undefined;
+    // Still bare after the resolver had its turn: a dependency, not a miss.
+    if (!next && !source.startsWith("/")) packages?.add(source);
+    return next ? resolveExportedName(next, wanted, treeResults, analysedFiles, seen, packages) : undefined;
   };
 
   // 1. Published by this file under a name it declares itself.
