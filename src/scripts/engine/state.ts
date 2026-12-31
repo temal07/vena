@@ -269,6 +269,9 @@ export type CallSite = {
     line?: number;
     /** Nothing takes the call's result: `log(x);`, `await send(x);`. */
     discarded?: true;
+    /** What takes the result takes only part of it: `const { a } = f(x)`,
+     *  `f(x).a`, `[b] = f(x)`. */
+    partial?: true;
 };
 
 /**
