@@ -274,11 +274,6 @@ function itemTargets(node: TSESTree.CallExpression | TSESTree.NewExpression, cal
 const CHAINED = new Set(["then", "catch", "finally"]);
 
 /**
- * True when nothing takes the call's result: it is a statement of its own,
- * once `await`, `void`, `!`-free wrappers and `.then`/`.catch` chains are
- * looked through. `if (has(x))` uses its result; `log(x);` doesn't.
- */
-/**
  * Whether what takes the call's result takes only part of it: a property of
  * it (`f(x).a`), or pieces of it through a pattern (`const { a } = f(x)`,
  * `[b] = f(x)`). Awaiting or casting it on the way keeps it whole.
@@ -304,6 +299,11 @@ function resultInPart(node: TSESTree.CallExpression | TSESTree.NewExpression): b
     return false;
 }
 
+/**
+ * True when nothing takes the call's result: it is a statement of its own,
+ * once `await`, `void`, `!`-free wrappers and `.then`/`.catch` chains are
+ * looked through. `if (has(x))` uses its result; `log(x);` doesn't.
+ */
 function resultDiscarded(node: TSESTree.CallExpression | TSESTree.NewExpression): boolean {
     const ancestors = state.ancestors;
     let child: TSESTree.Node = node;
