@@ -111,9 +111,9 @@ export class LiveProject {
       const records = this.records();
       const analysis = linkProject(records);
       this.linked = { analysis, index: indexGraph(analysis.graph) };
+      // Lines are quoted from the version that was linked, not from the disk.
+      readSourcesFrom(analysis.graph, (file) => records.fileTexts[file]);
     }
-    // Lines are quoted from the version that was linked, not from the disk.
-    readSourcesFrom((file) => this.files.get(file)?.good?.text);
     return this.linked;
   }
 

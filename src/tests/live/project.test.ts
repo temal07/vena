@@ -9,6 +9,8 @@ import { mkdir, rename, rm, symlink } from "fs/promises";
 import { join } from "path";
 import { analyse } from "../../scripts/analyse";
 import { LiveProject } from "../../scripts/live/project";
+import { formatStarts, rankStarts } from "../../scripts/query/ask";
+import { indexGraph } from "../../scripts/query/graph";
 import { fixtureDir } from "../engine/helpers";
 
 const dirs: string[] = [];
@@ -132,6 +134,22 @@ describe("a live project", () => {
         await p.live.sync();
         expect(p.edges()).toContain("b.ts:who -> a2.ts:name");
         expect(p.live.freshness().stale.map((s) => s.file)).toEqual(["b.ts"]);
+    });
+
+    test("quotes its own text, and leaves other graphs in the process to theirs", async () => {
+        const quoted = (graph: Parameters<typeof rankStarts>[0]) => {
+            const starts = rankStarts(graph, indexGraph(graph), "the `who` variable", {});
+            return formatStarts(graph, "who", { starts, total: starts.length, clear: false }).join("\n");
+        };
+        const other = await open({ "o.ts": caller("./a").replace("ada", "from disk"), "a.ts": greet });
+        const { graph: built } = await analyse(other.dir);
+        const p = await open({ "a.ts": greet, "b.ts": caller("./a") });
+        const live = p.live.current().analysis.graph;
+        await p.write("b.ts", "const who = ");              // half-written: the last good text is quoted
+        await p.live.sync();
+        expect(p.live.current().analysis.graph).toBe(live);
+        expect(quoted(live)).toContain('const who = "ada";');
+        expect(quoted(built)).toContain('const who = "from disk";');
     });
 
     test("a link to nowhere doesn't stop the rest", async () => {
