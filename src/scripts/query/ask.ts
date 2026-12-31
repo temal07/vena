@@ -869,12 +869,20 @@ export function startAddress(graph: Graph, start: Start): string {
 }
 
 const sources = new Map<string, string[] | null>();
+let readSource = (file: string): string | undefined => readFileSync(file, "utf8");
+
+/** Reads files' text through `read` from now on, forgetting what was read
+ *  before: a live graph answers from the text it was built from, which changes. */
+export function readSourcesFrom(read: (file: string) => string | undefined): void {
+    readSource = read;
+    sources.clear();
+}
 
 /** A file's lines, read from the project when it is there. */
 function sourceOf(file: string): string[] | null {
     if (!sources.has(file)) {
         try {
-            sources.set(file, readFileSync(file, "utf8").split("\n"));
+            sources.set(file, readSource(file)?.split("\n") ?? null);
         } catch {
             sources.set(file, null);
         }

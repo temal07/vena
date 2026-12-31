@@ -61,11 +61,14 @@ export function collectVariables(
     state.functionTypeOf = new WeakMap();
     state.resolvedFields = new Map();
     state.chainCache = null;
-    // Same reasoning for the walk state. A balanced walk leaves both at their
+    // Same reasoning for the walk state. A balanced walk leaves all of it at its
     // initial value anyway; resetting means a file that threw mid-walk can't
     // hand its leftover feed target to the next one.
     state.currentFeedTargets = [];
     state.currentFeedsInferred = false;
+    state.currentFunction = null;
+    state.inReturnStatement = false;
+    state.declaratorKeys = new Map();
     const results: Results = { 
         declarations: [], 
         lookups: { resolved: 0, unresolved: 0, external: 0 },

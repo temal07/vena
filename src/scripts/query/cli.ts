@@ -6,7 +6,7 @@
  */
 import {
     DEFAULT_DEPTH, DEFAULT_MAX, indexGraph,
-    type Direction, type Graph, type GraphEdge, type GraphNode, type TraceResult,
+    type Direction, type Graph, type GraphEdge, type GraphIndex, type GraphNode, type TraceResult,
 } from "./graph";
 import { matchList, nearestNamed, resolveImported, resolveLine, resolveTarget, where } from "./address";
 import { ask, formatStarts, isQuestion, startAddress } from "./ask";
@@ -210,6 +210,204 @@ function capped(lines: string[], rerun: string): string[] {
     return kept;
 }
 
+/**
+ * Answers one target or question on a graph, a line at a time through `print`.
+ * Returns the exit code. The command line calls it with the graph it read;
+ * a live graph calls it with the one it holds. `graphPath` is only what the
+ * output calls the graph.
+ */
+export async function runTrace(
+    graph: Graph, index: GraphIndex, graphPath: string, target: string, args: ParsedArgs, print: (line: string) => void,
+): Promise<number> {
+    // Anything that isn't an address — it has a space, or names no file — is a question.
+    const question = isQuestion(target);
+    const starts = question ? [] : resolveTarget(graph, target);
+    // A person at a terminal gets the readable layout; anything reading a pipe
+    // (an agent, a script) gets the plain one it was built against.
+    const pretty = args.pretty ?? process.stdout.isTTY === true;
+    const { formatPretty } = pretty ? await import("./pretty") : { formatPretty: undefined };
+    const color = pretty && !process.env.NO_COLOR;
+    /** `--values`: run the tests with probes on this trace's steps.
+     *  `--record`: build the app with them and record while it's used. */
+    const valuesFor = async (result: TraceResult): Promise<Map<string, StepValues> | undefined> => {
+        if (!args.values && !args.record && args.run === undefined) return undefined;
+        const view = buildView(graph, index, result, { direction: args.direction, tests: args.tests });
+        if (!view) return undefined;
+        if (args.run !== undefined) {
+            const { runCommand } = await import("../values/command");
+            print(`vena-trace: running ${"`"}${args.run}${"`"} with probes on this trace. Its output follows.`);
+            print("");
+            const run = await runCommand(view, graph.root, args.run, {
+                wait: async () => {
+                    print("vena-trace: use it now (send requests, click around). Press Enter here when you're done.");
+                    for await (const _ of console) break;
+                },
+            });
+            const seen = [...run.byStep.values()].filter((v) => v.kind === "recorded").length;
+            print("");
+            if (run.error) print(`vena-trace: no values: ${run.error}`);
+            else print(`vena-trace: ${seen} of ${run.byStep.size} watched steps ran ${run.finished ? "before the command finished" : "while it ran"} (${run.events.length} values recorded, ${(run.ms / 1000).toFixed(1)}s).`);
+            print("");
+            return run.byStep;
+        }
+        if (args.record) {
+            const { recordValues } = await import("../values/record");
+            print("vena-trace: building the app with probes on this trace…");
+            const run = await recordValues(view, graph.root, {
+                wait: async (instructions) => {
+                    print("");
+                    for (const line of instructions) print(line);
+                    print("");
+                    process.stdout.write("Press Enter here when you're done. ");
+                    for await (const _ of console) break;
+                    print("");
+                },
+            });
+            const seen = [...run.byStep.values()].filter((v) => v.kind === "recorded").length;
+            if (run.error) print(`vena-trace: no values: ${run.error}`);
+            else print(`vena-trace: ${seen} of ${run.byStep.size} watched steps ran while you used the app (${run.events.length} values recorded).`);
+            print("");
+            return run.byStep;
+        }
+        const { collectValues } = await import("../values/run");
+        print(`vena-trace: running ${"`"}${testCommand(graph.root)}${"`"} to see real values…`);
+        const run = await collectValues(view, graph.root);
+        const ran = [...run.byStep.values()].filter((v) => v.kind === "recorded").length;
+        const tests = run.tests ? `${run.tests}, ` : "";
+        if (run.error) print(`vena-trace: no values: ${run.error}`);
+        else print(`vena-trace: ${ran} of ${run.byStep.size} watched steps ran in the tests (${tests}${(run.ms / 1000).toFixed(1)}s).`);
+        print("");
+        return run.byStep;
+    };
+    if ((args.values || args.record || args.run !== undefined) && !pretty && !args.open && args.html === undefined) {
+        print("vena-trace: --values and --record show in the readable layout (--pretty) or the page (--open); ignoring them here.");
+    }
+    const render = async (result: TraceResult) => formatPretty
+        ? formatPretty(graph, index, result, { direction: args.direction, tests: args.tests, color, values: await valuesFor(result), valuesSource: args.record || args.run !== undefined ? "app" : "tests" })
+        : formatTrace(graph, result);
+    const options = {
+        direction: args.direction,
+        maxDepth: args.maxDepth,
+        maxNodes: args.maxNodes,
+        strict: args.strict,
+    };
+    /** `--open` / `--html`: the trace as a page instead of text. */
+    const page = args.open || args.html !== undefined
+        ? async (result: TraceResult, address: string) => {
+            const { formatHtml } = await import("./html");
+            const html = formatHtml(graph, index, result, { direction: args.direction, tests: args.tests, target: address, values: await valuesFor(result), valuesSource: args.record || args.run !== undefined ? "app" : "tests" });
+            const out = args.html ?? join(tmpdir(), "vena-trace", `${address.replace(/[^\w.-]+/g, "_")}${args.direction === "backward" ? "_back" : ""}.html`);
+            await Bun.write(out, html);
+            if (args.html !== undefined) {
+                print(`vena-trace: wrote ${out}`);
+                return;
+            }
+            openInBrowser(out);
+            print(`vena-trace: opened ${out}`);
+        }
+        : undefined;
+
+    // A question in plain words: the best starts, and the first traced when it
+    // is clearly ahead. Otherwise the list alone, so a wrong guess isn't traced.
+    if (question) {
+        const asked = ask(graph, index, target, { direction: args.direction, tests: args.tests });
+        if (asked.starts.length === 0) {
+            print(`vena-trace: nothing in ${graphPath} matches "${target}". Use words, names or strings from the code, or an address: file:line:name, file:name, file:line, or global:process for a global such as process.env.`);
+            return 1;
+        }
+        const flags = [...(args.direction === "backward" ? ["--back"] : []), ...(args.strict ? ["--strict"] : [])];
+        const out = formatStarts(graph, target, asked, { graphPath, flags });
+        if (!asked.clear) {
+            out.push("", "vena-trace: no clear best match, so nothing is traced yet. Run the command under the one you mean before reading code: its trace follows the value across files.");
+            for (const line of out) print(line);
+            return 0;
+        }
+        const best = asked.starts[0]!;
+        const address = startAddress(graph, best);
+        out.push("", "vena-trace: tracing 1, the clear best match. To trace another, run the command under it.");
+        let from = best.node ? [best.node] : [];
+        if (!best.node) {
+            const line = resolveLine(graph, address);
+            if (line) {
+                const carried = lineStarts(graph, address, line, args.direction === "backward", args.strict);
+                out.push(...carried.header);
+                from = carried.from;
+            }
+        }
+        if (page && from[0]) {
+            for (const line of out) print(line);
+            await page(traverse(graph, index, from[0], options), `${where(graph, from[0])}:${from[0].name}`);
+            return 0;
+        }
+        for (const start of from) {
+            const result = traverse(graph, index, start, options);
+            out.push("", ...(pretty ? await render(result) : formatTrace(graph, result, { concise: true })));
+        }
+        for (const line of capped(out, ["vena-trace", address, graphPath, ...flags].join(" "))) print(line);
+        return 0;
+    }
+
+    // A name the file imports rather than declares: trace the declaration it
+    // comes from. Several (a file spec matching more than one file) list below.
+    if (starts.length === 0) {
+        const imported = resolveImported(graph, target).map(({ node }) => node);
+        if (imported.length === 1) {
+            print(`vena-trace: ${target} is imported; tracing its declaration, ${where(graph, imported[0]!)}:${imported[0]!.name}.`);
+            print("");
+        }
+        starts.push(...imported);
+    }
+
+    // `file:line:name` with the line a little off: the name decides.
+    if (starts.length === 0) {
+        const nearest = nearestNamed(graph, target);
+        if (nearest) {
+            print(`vena-trace: no ${target}; tracing ${where(graph, nearest)}:${nearest.name}, the nearest \`${nearest.name}\` in that file.`);
+            print("");
+            starts.push(nearest);
+        }
+    }
+
+    if (starts.length === 0) {
+        // Nothing is declared on that line: trace what the line does instead.
+        const line = resolveLine(graph, target);
+        if (!line) {
+            print(`vena-trace: nothing matching ${target} in ${graphPath}`);
+            return 1;
+        }
+        const { header, from } = lineStarts(graph, target, line, args.direction === "backward", args.strict);
+        for (const text of header) print(text);
+        if (page && from[0]) {
+            if (from.length > 1) print(`vena-trace: showing the first; the page shows one trace at a time.`);
+            await page(traverse(graph, index, from[0], options), `${where(graph, from[0])}:${from[0].name}`);
+            return 0;
+        }
+        for (const start of from) {
+            print("");
+            for (const text of await render(traverse(graph, index, start, options))) print(text);
+        }
+        return 0;
+    }
+
+    if (starts.length > 1) {
+        // Every line here is a valid target, which is the point: the ambiguity
+        // message hands back addresses that can be pasted straight into a rerun.
+        print(`vena-trace: ${starts.length} declarations match ${target}; tracing the first.`);
+        print(`vena-trace: re-run with one of these to pick another:`);
+        for (const line of matchList(graph, starts)) print(line);
+        print("");
+    }
+
+    const result = traverse(graph, index, starts[0]!, options);
+
+    if (page) {
+        await page(result, `${where(graph, starts[0]!)}:${starts[0]!.name}`);
+        return 0;
+    }
+    for (const line of await render(result)) print(line);
+    return 0;
+}
+
 async function main(): Promise<void> {
     // Before parseArgs, so help is a success rather than an "unknown option"
     // error on stderr with exit 1.
@@ -247,193 +445,8 @@ async function main(): Promise<void> {
         process.exit(1);
     }
 
-    // Anything that isn't an address — it has a space, or names no file — is a question.
-    const question = isQuestion(target);
-    const starts = question ? [] : resolveTarget(graph, target);
-    const index = indexGraph(graph);
-    // A person at a terminal gets the readable layout; anything reading a pipe
-    // (an agent, a script) gets the plain one it was built against.
-    const pretty = args.pretty ?? process.stdout.isTTY === true;
-    const { formatPretty } = pretty ? await import("./pretty") : { formatPretty: undefined };
-    const color = pretty && !process.env.NO_COLOR;
-    /** `--values`: run the tests with probes on this trace's steps.
-     *  `--record`: build the app with them and record while it's used. */
-    const valuesFor = async (result: TraceResult): Promise<Map<string, StepValues> | undefined> => {
-        if (!args.values && !args.record && args.run === undefined) return undefined;
-        const view = buildView(graph, index, result, { direction: args.direction, tests: args.tests });
-        if (!view) return undefined;
-        if (args.run !== undefined) {
-            const { runCommand } = await import("../values/command");
-            console.log(`vena-trace: running ${"`"}${args.run}${"`"} with probes on this trace. Its output follows.`);
-            console.log("");
-            const run = await runCommand(view, graph.root, args.run, {
-                wait: async () => {
-                    console.log("vena-trace: use it now (send requests, click around). Press Enter here when you're done.");
-                    for await (const _ of console) break;
-                },
-            });
-            const seen = [...run.byStep.values()].filter((v) => v.kind === "recorded").length;
-            console.log("");
-            if (run.error) console.log(`vena-trace: no values: ${run.error}`);
-            else console.log(`vena-trace: ${seen} of ${run.byStep.size} watched steps ran ${run.finished ? "before the command finished" : "while it ran"} (${run.events.length} values recorded, ${(run.ms / 1000).toFixed(1)}s).`);
-            console.log("");
-            return run.byStep;
-        }
-        if (args.record) {
-            const { recordValues } = await import("../values/record");
-            console.log("vena-trace: building the app with probes on this trace…");
-            const run = await recordValues(view, graph.root, {
-                wait: async (instructions) => {
-                    console.log("");
-                    for (const line of instructions) console.log(line);
-                    console.log("");
-                    process.stdout.write("Press Enter here when you're done. ");
-                    for await (const _ of console) break;
-                    console.log("");
-                },
-            });
-            const seen = [...run.byStep.values()].filter((v) => v.kind === "recorded").length;
-            if (run.error) console.log(`vena-trace: no values: ${run.error}`);
-            else console.log(`vena-trace: ${seen} of ${run.byStep.size} watched steps ran while you used the app (${run.events.length} values recorded).`);
-            console.log("");
-            return run.byStep;
-        }
-        const { collectValues } = await import("../values/run");
-        console.log(`vena-trace: running ${"`"}${testCommand(graph.root)}${"`"} to see real values…`);
-        const run = await collectValues(view, graph.root);
-        const ran = [...run.byStep.values()].filter((v) => v.kind === "recorded").length;
-        const tests = run.tests ? `${run.tests}, ` : "";
-        if (run.error) console.log(`vena-trace: no values: ${run.error}`);
-        else console.log(`vena-trace: ${ran} of ${run.byStep.size} watched steps ran in the tests (${tests}${(run.ms / 1000).toFixed(1)}s).`);
-        console.log("");
-        return run.byStep;
-    };
-    if ((args.values || args.record || args.run !== undefined) && !pretty && !args.open && args.html === undefined) {
-        console.log("vena-trace: --values and --record show in the readable layout (--pretty) or the page (--open); ignoring them here.");
-    }
-    const render = async (result: TraceResult) => formatPretty
-        ? formatPretty(graph, index, result, { direction: args.direction, tests: args.tests, color, values: await valuesFor(result), valuesSource: args.record || args.run !== undefined ? "app" : "tests" })
-        : formatTrace(graph, result);
-    const options = {
-        direction: args.direction,
-        maxDepth: args.maxDepth,
-        maxNodes: args.maxNodes,
-        strict: args.strict,
-    };
-    /** `--open` / `--html`: the trace as a page instead of text. */
-    const page = args.open || args.html !== undefined
-        ? async (result: TraceResult, address: string) => {
-            const { formatHtml } = await import("./html");
-            const html = formatHtml(graph, index, result, { direction: args.direction, tests: args.tests, target: address, values: await valuesFor(result), valuesSource: args.record || args.run !== undefined ? "app" : "tests" });
-            const out = args.html ?? join(tmpdir(), "vena-trace", `${address.replace(/[^\w.-]+/g, "_")}${args.direction === "backward" ? "_back" : ""}.html`);
-            await Bun.write(out, html);
-            if (args.html !== undefined) {
-                console.log(`vena-trace: wrote ${out}`);
-                return;
-            }
-            openInBrowser(out);
-            console.log(`vena-trace: opened ${out}`);
-        }
-        : undefined;
-
-    // A question in plain words: the best starts, and the first traced when it
-    // is clearly ahead. Otherwise the list alone, so a wrong guess isn't traced.
-    if (question) {
-        const asked = ask(graph, index, target, { direction: args.direction, tests: args.tests });
-        if (asked.starts.length === 0) {
-            console.log(`vena-trace: nothing in ${graphPath} matches "${target}". Use words, names or strings from the code, or an address: file:line:name, file:name, file:line, or global:process for a global such as process.env.`);
-            process.exit(1);
-        }
-        const flags = [...(args.direction === "backward" ? ["--back"] : []), ...(args.strict ? ["--strict"] : [])];
-        const out = formatStarts(graph, target, asked, { graphPath, flags });
-        if (!asked.clear) {
-            out.push("", "vena-trace: no clear best match, so nothing is traced yet. Run the command under the one you mean before reading code: its trace follows the value across files.");
-            for (const line of out) console.log(line);
-            return;
-        }
-        const best = asked.starts[0]!;
-        const address = startAddress(graph, best);
-        out.push("", "vena-trace: tracing 1, the clear best match. To trace another, run the command under it.");
-        let from = best.node ? [best.node] : [];
-        if (!best.node) {
-            const line = resolveLine(graph, address);
-            if (line) {
-                const carried = lineStarts(graph, address, line, args.direction === "backward", args.strict);
-                out.push(...carried.header);
-                from = carried.from;
-            }
-        }
-        if (page && from[0]) {
-            for (const line of out) console.log(line);
-            await page(traverse(graph, index, from[0], options), `${where(graph, from[0])}:${from[0].name}`);
-            return;
-        }
-        for (const start of from) {
-            const result = traverse(graph, index, start, options);
-            out.push("", ...(pretty ? await render(result) : formatTrace(graph, result, { concise: true })));
-        }
-        for (const line of capped(out, ["vena-trace", address, graphPath, ...flags].join(" "))) console.log(line);
-        return;
-    }
-
-    // A name the file imports rather than declares: trace the declaration it
-    // comes from. Several (a file spec matching more than one file) list below.
-    if (starts.length === 0) {
-        const imported = resolveImported(graph, target).map(({ node }) => node);
-        if (imported.length === 1) {
-            console.log(`vena-trace: ${target} is imported; tracing its declaration, ${where(graph, imported[0]!)}:${imported[0]!.name}.`);
-            console.log("");
-        }
-        starts.push(...imported);
-    }
-
-    // `file:line:name` with the line a little off: the name decides.
-    if (starts.length === 0) {
-        const nearest = nearestNamed(graph, target);
-        if (nearest) {
-            console.log(`vena-trace: no ${target}; tracing ${where(graph, nearest)}:${nearest.name}, the nearest \`${nearest.name}\` in that file.`);
-            console.log("");
-            starts.push(nearest);
-        }
-    }
-
-    if (starts.length === 0) {
-        // Nothing is declared on that line: trace what the line does instead.
-        const line = resolveLine(graph, target);
-        if (!line) {
-            console.log(`vena-trace: nothing matching ${target} in ${graphPath}`);
-            process.exit(1);
-        }
-        const { header, from } = lineStarts(graph, target, line, args.direction === "backward", args.strict);
-        for (const text of header) console.log(text);
-        if (page && from[0]) {
-            if (from.length > 1) console.log(`vena-trace: showing the first; the page shows one trace at a time.`);
-            await page(traverse(graph, index, from[0], options), `${where(graph, from[0])}:${from[0].name}`);
-            return;
-        }
-        for (const start of from) {
-            console.log("");
-            for (const text of await render(traverse(graph, index, start, options))) console.log(text);
-        }
-        return;
-    }
-
-    if (starts.length > 1) {
-        // Every line here is a valid target, which is the point: the ambiguity
-        // message hands back addresses that can be pasted straight into a rerun.
-        console.log(`vena-trace: ${starts.length} declarations match ${target}; tracing the first.`);
-        console.log(`vena-trace: re-run with one of these to pick another:`);
-        for (const line of matchList(graph, starts)) console.log(line);
-        console.log("");
-    }
-
-    const result = traverse(graph, index, starts[0]!, options);
-
-    if (page) {
-        await page(result, `${where(graph, starts[0]!)}:${starts[0]!.name}`);
-        return;
-    }
-    for (const line of await render(result)) console.log(line);
+    const code = await runTrace(graph, indexGraph(graph), graphPath, target, args, (line) => console.log(line));
+    if (code !== 0) process.exit(code);
 }
 
 if (import.meta.main) await main();
