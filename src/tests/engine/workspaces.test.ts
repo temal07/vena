@@ -91,3 +91,32 @@ test("jsx: a component from a workspace package gets its props", async () => {
         "apps/web/send.tsx": `import { Invite } from "@acme/email/invite"; const flag = true; const el = <Invite showSender={flag} />;`,
     })).toContain("flag -> showSender");
 });
+
+// The resolver is handed to every module specifier, not only to imports: a
+// barrel's `export * from` and `export { x } from` go through it too, and a
+// monorepo's package index is mostly those.
+test("a barrel re-exporting from a workspace package is followed to the declaration", async () => {
+    const edges = await crossFileEdges({
+        "packages/lib/package.json": pkg("@acme/lib"),
+        "packages/lib/greet.ts": GREET,
+        "packages/lib/shout.ts": `export function shout(name) { return name }`,
+        "packages/ui/index.ts": `export * from "@acme/lib/greet"; export { shout } from "@acme/lib/shout";`,
+        "app.ts": `import { greet, shout } from "./packages/ui"; const a = greet("hi"); const b = shout("hey");`,
+    });
+    expect(edges).toContain("greet -> a");
+    expect(edges).toContain("shout -> b");
+});
+
+// tsconfig `paths` is the project saying outright what a specifier means, so
+// when it maps a name a workspace package also declares, the mapping wins.
+test("a tsconfig paths mapping wins over a workspace package of the same name", async () => {
+    const edges = await crossFileEdges({
+        "tsconfig.json": JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@acme/lib": ["./shim/lib.ts"] } } }),
+        "packages/lib/package.json": pkg("@acme/lib"),
+        "packages/lib/index.ts": `export function greet(pkgName) { return pkgName }`,
+        "shim/lib.ts": `export function greet(shimName) { return shimName }`,
+        "app.ts": `import { greet } from "@acme/lib"; const who = "hi"; const msg = greet(who);`,
+    });
+    expect(edges).toContain("who -> shimName");
+    expect(edges).not.toContain("who -> pkgName");
+});
