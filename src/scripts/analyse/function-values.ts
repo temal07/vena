@@ -11,6 +11,14 @@
  * wherever the call's value goes, the way an unknown call's does (gap 18).
  * That guess is dropped for a call that found its functions. Slots never
  * reach the finished graph.
+ *
+ * A function handed to a call we can't see into may come back as its result
+ * (`const C = forwardRef((props, ref) => ...)`, `memo(fn)`, `once(fn)`): gap 18
+ * already passes it there, inferred. The back trace takes that one hop too,
+ * so calls of `C` — `<C a={x} />` in another file included — reach the inner
+ * function. The wrapper may as well hand back something else entirely, so
+ * every edge such a find gives is inferred, and the call keeps its own
+ * pass-through guess beside it.
  */
 import { argLanding, argTargets, SLOT_BASE, strongerShape } from "../engine";
 import { relative } from "node:path";
@@ -46,7 +54,7 @@ export function functionValues(
         // First every function; after, only what the new edges can reach.
         const reachable = reachedFrom(index, changed ?? graph.nodes.filter((n) => n.kind === "function").map((n) => n.id));
         // Many calls share a callee (`res.json`, `props.onChange`): one trace each.
-        const memo = new Map<string, GraphNode[]>();
+        const memo = new Map<string, Found[]>();
         // `return h.fn(x)`: the functions returning each slot.
         const returnsTo = new Map<string, GraphNode[]>();
         for (const node of graph.nodes) {
@@ -60,9 +68,12 @@ export function functionValues(
         const next: ValueCall[] = [];
         for (const call of pending) {
             const holder = call.holder.kind === "import" ? realOf(call.holder) : call.holder;
+            // An imported function or class called by name is an ordinary
+            // call, resolved already: its slots were never used.
+            if (call.path.length === 0 && (holder?.kind === "function" || holder?.kind === "class")) continue;
             const start = holder ? index.byId.get(idOf(holder)) : undefined;
             const memoKey = start ? `${start.id}|${call.path.join(".")}${call.open ? ".*" : ""}` : "";
-            let found = start && reachable.has(start.id) ? memo.get(memoKey) : [];
+            let found: Found[] | undefined = start && reachable.has(start.id) ? memo.get(memoKey) : [];
             if (found === undefined) {
                 found = functionsOf(graph, index, start!, call.path, call.open === true);
                 memo.set(memoKey, found);
@@ -75,8 +86,9 @@ export function functionValues(
             const some = reaches.length < found.length;
             added.push(...wire(index, returnsTo, call, reaches, some));
             // Wired to some of its functions, the call can still be any other:
-            // its guess stays. It still counts as resolved, since it is wired.
-            if (!some) done.add(call);
+            // its guess stays; so it does when only a guess found them. It
+            // still counts as resolved, since it is wired.
+            if (!some && reaches.some((f) => !f.guessed)) done.add(call);
             resolved++;
         }
         if (added.length === 0) break;
@@ -90,7 +102,7 @@ export function functionValues(
     graph.edges = graph.edges.flatMap((edge) => {
         if (slots.has(edge.source) || slots.has(edge.target)) return [];
         const kept = edge.occurrences.filter((o) => o.fallbackOf === undefined || !guessed.has(`${o.file}:${o.fallbackOf}`));
-        for (const o of kept) delete o.fallbackOf;
+        for (const o of kept) { delete o.fallbackOf; delete o.piece; }
         return kept.length === 0 ? [] : [{ ...edge, occurrences: kept }];
     });
     graph.nodes = graph.nodes.filter((n) => !slots.has(n.id));
@@ -167,7 +179,9 @@ function reachedFrom(index: ReturnType<typeof indexGraph>, seeds: string[]): Set
         const node = index.byId.get(id);
         const fn = node?.kind === "function" && !asResult;
         for (const edge of index.outgoing.get(id) ?? []) {
-            if (edge.inferred) continue;
+            // An inferred hop only straight out of a function: one handed to a
+            // call we can't see into, which the back trace may take (above).
+            if (edge.inferred && !fn) continue;
             if (fn && edge.occurrences.every((o) => o.resultOf !== undefined)) continue;
             add(edge.target, false);
         }
@@ -179,16 +193,28 @@ function reachedFrom(index: ReturnType<typeof indexGraph>, seeds: string[]): Set
 }
 
 
+/** A function a call can reach; `guessed` when only through a call we can't
+ *  see into, which may not hand it back. */
+type Found = { fn: GraphNode; guessed: boolean };
+
 /** The functions `start` can be at `path`: traced back, entering none of them. */
-function functionsOf(graph: Graph, index: ReturnType<typeof indexGraph>, start: GraphNode, path: string[], open: boolean): GraphNode[] {
+function functionsOf(graph: Graph, index: ReturnType<typeof indexGraph>, start: GraphNode, path: string[], open: boolean): Found[] {
     const trace = traverse(graph, index, start, {
         direction: "backward", maxDepth: DEPTH, maxNodes: NODES, held: path, functionValues: true, openEnded: open, strict: true,
+        passedThrough: true,
     });
-    const found = new Map<string, GraphNode>();
+    const found = new Map<string, Found>();
     for (const step of trace.steps) {
-        if (step.asValue && step.depth > 0) found.set(step.node.id, step.node);
+        if (!step.asValue || step.depth === 0) continue;
+        // One proven way to it makes it proven.
+        const guessed = step.inferred === true && (found.get(step.node.id)?.guessed ?? true);
+        found.set(step.node.id, { fn: step.node, guessed });
     }
-    return [...found.values()];
+    // Guesses only where nothing is proven: a function the value is known to
+    // be shouldn't turn inferred beside one a wrapper merely may return.
+    const all = [...found.values()];
+    const proven = all.filter((f) => !f.guessed);
+    return proven.length > 0 ? proven : all;
 }
 
 /**
@@ -198,17 +224,19 @@ function functionsOf(graph: Graph, index: ReturnType<typeof indexGraph>, start: 
  * handler or any of the dozens a test file installs, and the tests' are no
  * reason to lose the one the app has. None, when even those are too many.
  */
-function withinReach(root: string, call: ValueCall, found: GraphNode[]): GraphNode[] {
+function withinReach(root: string, call: ValueCall, found: Found[]): Found[] {
     if (found.length <= MAX_FUNCTIONS) return found;
     if (isTestFile(relative(root, call.file))) return [];
-    const ours = found.filter((fn) => !isTestFile(relative(root, fn.file)));
+    const ours = found.filter((f) => !isTestFile(relative(root, f.fn.file)));
     return ours.length <= MAX_FUNCTIONS ? ours : [];
 }
 
-/** The edges `call` gets now that it reaches `functions`; `some`: there are
+/** The edges `call` gets now that it reaches `found`; `some`: there are
  *  others it can reach too, so even one is a guess. */
-function wire(index: ReturnType<typeof indexGraph>, returnsTo: Map<string, GraphNode[]>, call: ValueCall, functions: GraphNode[], some = false): GraphEdge[] {
-    const inferred = functions.length > 1 || some;
+function wire(index: ReturnType<typeof indexGraph>, returnsTo: Map<string, GraphNode[]>, call: ValueCall, found: Found[], some = false): GraphEdge[] {
+    const functions = found.map((f) => f.fn);
+    const guessed = new Set(found.filter((f) => f.guessed).map((f) => f.fn.id));
+    const several = functions.length > 1 || some;
     const edges: GraphEdge[] = [];
     // Each argument, from wherever it came, into each function's parameter.
     for (const arg of call.args) {
@@ -225,7 +253,8 @@ function wire(index: ReturnType<typeof indexGraph>, returnsTo: Map<string, Graph
                         if (how.from !== undefined) out.from = how.from;
                         return out;
                     });
-                    edges.push({ source: edge.source, target: idOf(param), occurrences, ...((inferred || edge.inferred) && { inferred: true }) });
+                    edges.push({ source: edge.source, target: idOf(param), occurrences,
+                        ...((several || guessed.has(fn.id) || edge.inferred) && { inferred: true }) });
                 }
             }
         }
@@ -242,7 +271,7 @@ function wire(index: ReturnType<typeof indexGraph>, returnsTo: Map<string, Graph
     for (const fn of functions) {
         for (const edge of out) {
             edges.push({ source: fn.id, target: edge.target, occurrences: edge.occurrences.map((o) => ({ ...o, resultOf: call.call })),
-                ...((inferred || edge.inferred) && { inferred: true }) });
+                ...((several || guessed.has(fn.id) || edge.inferred) && { inferred: true }) });
         }
     }
     // `return h.fn(x)`: the function returns what each of them does.
@@ -251,7 +280,8 @@ function wire(index: ReturnType<typeof indexGraph>, returnsTo: Map<string, Graph
         for (const node of returnsTo.get(slot) ?? []) {
             const returned = node.returns?.filter((r) => idOf(r) === slot) ?? [];
             for (const r of returned) {
-                for (const fn of functions) node.returns!.push({ ...r, name: fn.name, file: fn.file, start: fn.start });
+                // Not a guessed one's: a return carries no inferred mark to say so.
+                for (const fn of functions) if (!guessed.has(fn.id)) node.returns!.push({ ...r, name: fn.name, file: fn.file, start: fn.start });
             }
         }
     }

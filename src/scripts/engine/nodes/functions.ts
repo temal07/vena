@@ -274,6 +274,32 @@ function itemTargets(node: TSESTree.CallExpression | TSESTree.NewExpression, cal
 const CHAINED = new Set(["then", "catch", "finally"]);
 
 /**
+ * Whether what takes the call's result takes only part of it: a property of
+ * it (`f(x).a`), or pieces of it through a pattern (`const { a } = f(x)`,
+ * `[b] = f(x)`). Awaiting or casting it on the way keeps it whole.
+ */
+function resultInPart(node: TSESTree.CallExpression | TSESTree.NewExpression): boolean {
+    const ancestors = state.ancestors;
+    let child: TSESTree.Node = node;
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+        const parent = ancestors[i]!;
+        if (parent === child) continue;
+        if (parent.type === "AwaitExpression" || parent.type === "ChainExpression" || parent.type === "TSNonNullExpression" ||
+            parent.type === "TSAsExpression" || parent.type === "TSSatisfiesExpression" || parent.type === "TSTypeAssertion") {
+            child = parent;
+            continue;
+        }
+        if (parent.type === "MemberExpression") return parent.object === child;
+        // Declarators are walked from their declaration, which is the parent here.
+        if (parent.type === "VariableDeclarator") return parent.init === child && parent.id.type !== "Identifier";
+        if (parent.type === "VariableDeclaration") return parent.declarations.some((d) => d.init === child && d.id.type !== "Identifier");
+        if (parent.type === "AssignmentExpression") return parent.right === child && (parent.left.type === "ObjectPattern" || parent.left.type === "ArrayPattern");
+        return false;
+    }
+    return false;
+}
+
+/**
  * True when nothing takes the call's result: it is a statement of its own,
  * once `await`, `void`, `!`-free wrappers and `.then`/`.catch` chains are
  * looked through. `if (has(x))` uses its result; `log(x);` doesn't.
@@ -376,6 +402,7 @@ export function visitCall(node: TSESTree.CallExpression | TSESTree.NewExpression
             callee: node.callee,
             line: node.loc.start.line,
             ...(resultDiscarded(node) && { discarded: true as const }),
+            ...(resultInPart(node) && { partial: true as const }),
         };
 
         for (let argIndex = 0; argIndex < node.arguments.length; argIndex++) {

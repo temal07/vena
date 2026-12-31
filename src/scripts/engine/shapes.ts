@@ -81,6 +81,8 @@ export const ELEMENT = "[]";
 const ELEMENT_READS = new Set(["at", "pop", "shift", "get", "find", "findLast"]);
 /** Methods that hand back the receiver's elements, in a collection again. */
 const SAME_ELEMENTS = new Set(["slice", "filter", "concat", "values", "entries", "reverse", "sort", "toSorted", "toReversed", "flat", "splice", "toSpliced"]);
+/** Of those, the ones whose elements are the receiver's and nothing else's. */
+const ONLY_ITS_ELEMENTS = new Set(["slice", "filter", "values", "reverse", "sort", "toSorted", "toReversed"]);
 /** Methods that only check the receiver: none of its elements come out. */
 const CHECKS = new Set(["has", "includes", "indexOf", "lastIndexOf"]);
 
@@ -161,11 +163,17 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
     // nothing but that read comes between.
     const readAlso = (i: number, key: string) => {
         const read = fromPath !== undefined ? fromPath.split(".").length : from !== undefined ? 1 : 0;
-        if (i !== top - read) return;     // something else came between
+        // Something else came between — unless only steps that keep the
+        // elements did: `for (… of [...xs].reverse())` is an element of xs.
+        if (i !== top - read && i !== keptAt) return;
         if (from === undefined) from = key;
         else fromPath = `${fromPath ?? from}.${key}`;
     };
     const takeElement = (i: number) => readAlso(i, ELEMENT);
+    // The ancestor that still holds the read's elements and nothing else:
+    // `[...xs]`, `xs.slice()`, `xs.reverse()`, as far as they go.
+    let keptAt: number | undefined;
+    const readEnd = () => top - (fromPath !== undefined ? fromPath.split(".").length : from !== undefined ? 1 : 0);
     // The ancestor being crossed; where the value landed is just above it.
     let at = top;
     const landing = (child: TSESTree.Node, final: FlowShape): Landing => {
@@ -256,7 +264,17 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
                         takeElement(i);
                         return landing(parent, strongerShape(shape, "part"));
                     }
-                    if (method !== undefined && SAME_ELEMENTS.has(method)) return landing(parent, strongerShape(shape, "part"));
+                    if (method !== undefined && SAME_ELEMENTS.has(method)) {
+                        // `for (… of xs.slice())`: still one element of xs each.
+                        const loop = state.ancestors[i - 2];
+                        if (ONLY_ITS_ELEMENTS.has(method) && (keptAt ?? readEnd()) === i &&
+                            loop?.type === "ForOfStatement" && loop.right === parent) {
+                            keptAt = i - 1;
+                            shape = strongerShape(shape, "part");
+                            break;
+                        }
+                        return landing(parent, strongerShape(shape, "part"));
+                    }
                     // `p.then((v) => …)`: p goes into v; what comes out is the callback's.
                     if (method === "then" && isInlineFunction(parent.arguments[0])) return { ...landing(parent, "computed"), nothing: true };
                     // `p.catch(…)`, `p.finally(…)`: p's value passes on.
@@ -397,6 +415,8 @@ function flowHere(start: FlowShape = "same", itemsOf?: TSESTree.Node, top = stat
             case "ArrayExpression":
                 if (mergingArray) {
                     mergingArray = false;
+                    // `[...xs]` alone: xs's elements, nothing added.
+                    if (parent.elements.length === 1 && (keptAt ?? readEnd()) === i + 1) keptAt = i - 1;
                     break;
                 }
                 // An element: stored under its position, as an object's value is under its key.
@@ -516,9 +536,10 @@ export function carryLanding<T extends { into?: string; intoPath?: string; from?
 }
 
 /** What comes out of a call Vena can't see is its result, computed from
- *  what went in — never the value itself. */
-export function throughUnknownCall(fed: Feed): Feed {
-    return { ...fed, shape: "computed" };
+ *  what went in — never the value itself. `piece`: only part of it is
+ *  passed on, so not even a guess at the value itself (`Use.feeds`). */
+export function throughUnknownCall(fed: Feed, piece = false): Feed {
+    return { ...fed, shape: "computed", ...(piece && { piece: true as const }) };
 }
 
 /** A parameter feed with how the argument arrives there (argLanding). */
