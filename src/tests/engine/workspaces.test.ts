@@ -120,3 +120,18 @@ test("a tsconfig paths mapping wins over a workspace package of the same name", 
     expect(edges).toContain("who -> shimName");
     expect(edges).not.toContain("who -> pkgName");
 });
+
+// A name declared twice (a copied example deeper in the tree) keeps the
+// shallower one first, and a package.json that isn't JSON is skipped, not fatal.
+test("a duplicated name prefers the shallower package; a malformed package.json is skipped", async () => {
+    const edges = await crossFileEdges({
+        "packages/lib/package.json": pkg("@acme/lib"),
+        "packages/lib/index.ts": `export function greet(realName) { return realName }`,
+        "examples/demo/packages/lib/package.json": pkg("@acme/lib"),
+        "examples/demo/packages/lib/index.ts": `export function greet(copyName) { return copyName }`,
+        "broken/package.json": `{ "name": "@acme/broken", `,
+        "app.ts": `import { greet } from "@acme/lib"; const who = "hi"; const msg = greet(who);`,
+    });
+    expect(edges).toContain("who -> realName");
+    expect(edges).not.toContain("who -> copyName");
+});

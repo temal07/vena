@@ -3,6 +3,7 @@
  * method and field it could reach is known.
  */
 import type { TSESTree } from "@typescript-eslint/typescript-estree";
+import { isAbsolute } from "path";
 import { KNOWN_GLOBALS } from "../globals";
 import type { Binding, Results, ValueCall } from "../types";
 import { elementStore, resolveSite, valueCalleeOf } from "./classes";
@@ -29,6 +30,11 @@ import { attachUse, feedOf } from "./uses";
  */
 /** Slot offsets start past any file's length, so no node of the source has one. */
 export const SLOT_BASE = 1_000_000_000;
+
+/** An argument passing through a call we can't see into reaches its targets
+ *  only in part: as one property of an object argument (`f({ k: x })`), or
+ *  in one part of the result (`const { a } = f(x)`, `f(x).a`). */
+const pieceOf = (call: { site: CallSite; key?: string }): boolean => call.key !== undefined || call.site.partial === true;
 
 /** `this.logger.warn`, `mailer.send`, `warn`: the callee as written, when short. */
 function calleeText(site: CallSite): string {
@@ -139,7 +145,16 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
         if (callee?.kind === "import") {
             const entry = { callee, argIndex: call.argIndex, id: call.id, fallback: [], ...(call.key !== undefined && { key: call.key }) };
             results.deferredCallFeeds.push(entry);
-            deferred.push({ entry, fallback: call.fallback, site: call.site });
+            // The import may be no function of ours but a value holding one
+            // (`export const C = wrap(fn)`): a slot waits in the fallback, as
+            // for `handlers.save(x)` above, used only if no parameter is found.
+            // Only an import of our own files (rewritten to a path): a
+            // package's holds no code of ours.
+            const ours = callee.source !== undefined && isAbsolute(callee.source);
+            const through = ours && !call.storeTarget && !call.storeOn ? valueCallAt(call.site) : undefined;
+            const slot = through ? slotFor(call.site) : undefined;
+            if (through && slot) through.args.push({ argIndex: call.argIndex, ...(call.key !== undefined && { key: call.key }), slot });
+            deferred.push({ entry, fallback: call.fallback, site: call.site, ...(slot && { slot, call: call.site.start }) });
             trace("resolve", `call ${name}(arg ${call.argIndex}) -> import, resolved across files later`);
             continue;
         }
@@ -156,7 +171,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             through.args.push({ argIndex: call.argIndex, ...(call.key !== undefined && { key: call.key }), slot });
             answers.set(call.id, [
                 { ...feedOf(slot, false), call: call.site.start },
-                ...call.fallback.map((target) => ({ ...throughUnknownCall(feedOf(target, true)), fallbackOf: call.site.start })),
+                ...call.fallback.map((target) => ({ ...throughUnknownCall(feedOf(target, true), pieceOf(call)), fallbackOf: call.site.start })),
                 ...(call.site.discarded && call.fallback.length === 0 ? underKey(call.key, [{ ...feedOf(endFor(call.site), false), fallbackOf: call.site.start }]) : []),
             ]);
             trace("resolve", `call ${name}(arg ${call.argIndex}) -> through a value, resolved once the graph is built`);
@@ -173,7 +188,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
                 ? keyed(stored)
                 : call.site.discarded && call.fallback.length === 0 && callee?.kind !== "function" && callee?.kind !== "class"
                 ? underKey(call.key, [feedOf(endFor(call.site), false)])
-                : call.fallback.map((target) => throughUnknownCall(feedOf(target, true))));
+                : call.fallback.map((target) => throughUnknownCall(feedOf(target, true), pieceOf(call))));
         trace("resolve", params
             ? `call ${name}(arg ${call.argIndex}${call.key ? `.${call.key}` : ""}) -> ${params.map((p) => p.name).join(", ") || "no parameter reads it"}`
             : `call ${name}(arg ${call.argIndex}) -> no parameter, passes through`);
@@ -196,6 +211,13 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
         const through = !callee && !foreignReceiver && !importReceiver ? valueCallAt(pending.site) : undefined;
         if (callee) {
             attachUse(callee, pending.use, pending.inReturnStatement, pending.fn);
+            // An imported callee given arguments has a value call (above); its
+            // result waits in a slot too, should the import hold a function.
+            const imported = callee.kind === "import" ? valueCalls.get(pending.site.start) : undefined;
+            if (imported) {
+                imported.result = slotFor(pending.site);
+                attachUse(imported.result, { ...pending.use }, pending.inReturnStatement, pending.fn);
+            }
             results.lookups.resolved++;
         } else if (through) {
             // What the call gives back waits in a slot of its own.
@@ -264,13 +286,16 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
         if (!answer) return [fed];          // a real target, or gap 16's to resolve
         // The answer says where the value lands; the placeholder knew what it was.
         const expanded = answer.flatMap(expand).map((e) => carryLanding(withShape(e, fed.shape), fed));
-        return fed.inferred ? expanded.map((e) => ({ ...e, inferred: true })) : expanded;
+        // Inferred, or a piece, anywhere on the way: so is what it expands to.
+        return fed.inferred || fed.piece
+            ? expanded.map((e) => ({ ...e, ...(fed.inferred && { inferred: true }), ...(fed.piece && { piece: true as const }) }))
+            : expanded;
     };
 
     for (const { entry, fallback, slot, call, site } of deferred) {
         entry.fallback = site.discarded && fallback.length === 0
             ? underKey(entry.key, [feedOf(endFor(site), false)])
-            : fallback.map((target) => throughUnknownCall(feedOf(target, true))).flatMap(expand);
+            : fallback.map((target) => throughUnknownCall(feedOf(target, true), pieceOf({ site, key: entry.key }))).flatMap(expand);
         if (slot && call !== undefined) {
             entry.fallback = [{ ...feedOf(slot, false), call }, ...entry.fallback.map((fed) => ({ ...fed, fallbackOf: call }))];
         }

@@ -551,6 +551,7 @@ export async function analyse(projectDir: string): Promise<{
     // Nor is a call end (endFor): the value really is passed to that call.
     return fallback.flatMap(expandDeferred).map((e) => ({
       ...carryLanding(withShape(e, fed.shape), fed),
+      ...(fed.piece && { piece: true as const }),
       inferred: e.start >= SLOT_BASE ? e.inferred === true || fed.inferred === true : true,
     }));
   };
@@ -658,6 +659,7 @@ export async function analyse(projectDir: string): Promise<{
         if (fed.from !== undefined) occurrence.from = fed.from;
         if (fed.fromPath !== undefined) occurrence.fromPath = fed.fromPath;
         if (fed.fallbackOf !== undefined) occurrence.fallbackOf = fed.fallbackOf;
+        if (fed.piece) occurrence.piece = true;
         if (fed.change) occurrence.change = changeText(use.file, fed.change);
         if (use.when) occurrence.when = whenText(use.file, use.when);
         edge.occurrences.push(occurrence);

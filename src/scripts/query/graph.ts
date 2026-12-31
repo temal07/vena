@@ -11,6 +11,8 @@ export type Occurrence = {
     shape?: FlowShape; into?: string; intoPath?: string; from?: string; fromPath?: string; change?: string;
     /** Conditions the flow happens under, innermost first; see types.ts. */
     when?: string[];
+    /** Only while the graph is built, never on disk: see types.ts. */
+    piece?: true;
 };
 export type GraphEdge = { source: string; target: string; occurrences: Occurrence[]; inferred?: boolean; shape?: FlowShape };
 /** An import that reached a project declaration; see types.ts. */
