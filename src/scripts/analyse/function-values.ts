@@ -75,7 +75,7 @@ export function functionValues(
             const some = reaches.length < found.length;
             added.push(...wire(index, returnsTo, call, reaches, some));
             // Wired to some of its functions, the call can still be any other:
-            // its guess stays.
+            // its guess stays. It still counts as resolved, since it is wired.
             if (!some) done.add(call);
             resolved++;
         }
