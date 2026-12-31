@@ -38,27 +38,31 @@ const MAX_SNIPPET = 200;
  * @param {number} start: start number (unique for each node)
  * @returns {string} a string combining the file and start position (number)
  */
+function deepFreeze(value: unknown, seen = new Set<unknown>()): void {
+  if (value === null || typeof value !== "object" || seen.has(value)) return;
+  seen.add(value);
+  if (value instanceof Map) { for (const [k, v] of value) { deepFreeze(k, seen); deepFreeze(v, seen); } return; }
+  if (value instanceof Set) { for (const v of value) deepFreeze(v, seen); return; }
+  Object.freeze(value);
+  for (const v of Object.values(value)) deepFreeze(v, seen);
+}
+
+/** A return entry with arrays of its own, so linking can add to them. */
+function copyReturn(r: NonNullable<Binding["returns"]>[number]): NonNullable<Binding["returns"]>[number] {
+  return {
+    ...r,
+    ...(r.ways && { ways: [...r.ways] }),
+    ...(r.at && { at: r.at.map((a) => ({ ...a })) }),
+    ...(r.calls && { calls: [...r.calls] }),
+  };
+}
+
 function nodeId(file: string, start: number): string {
   return `${file}:${start}`;
 }
 
-/**
- * Analyzes all source files in the given project directory, building a comprehensive
- * data flow graph of declarations, uses, and flow connections (feeds/returns/edges).
- *
- * @param {string} projectDir - The path to the root directory to be analyzed.
- * @returns {Promise<{
- *   graph: Graph,                                 // The constructed data flow graph.
- *   filesAnalysed: number,                        // Number of files successfully analyzed.
- *   lookups: {                                    // Stats on identifier lookups.
- *     resolved: number,                           // Identifiers resolved to a declaration.
- *     unresolved: number,                         // Identifiers not resolved.
- *     external: number                            // Identifiers resolved as external (globals).
- *   },
- *   skipped: { file: string, reason: string }[]   // Files that could not be parsed and why.
- * }>}
- */
-export async function analyse(projectDir: string): Promise<{
+/** What a build gives: the graph, and how complete it is. */
+export type Analysis = {
   graph: Graph,
   filesAnalysed: number,
   /** Every identifier lookup across every file, bucketed. `unresolved` is the
@@ -89,32 +93,43 @@ export async function analyse(projectDir: string): Promise<{
     noDeclaration: number,
     linked: number,
   },
-}> {
+};
+
+/** A project's files, each read and walked on its own: what linking starts
+ *  from. linkProject never changes them, so after a file changes only that
+ *  file needs reading again before the project is linked again. */
+export interface ProjectRecords {
+  projectDir: string;
+  treeResults: Record<string, Results>;
+  fileTexts: Record<string, string>;
+  skipped: { file: string, reason: string }[];
+}
+
+/**
+ * Analyzes all source files in the given project directory, building a comprehensive
+ * data flow graph of declarations, uses, and flow connections (feeds/returns/edges).
+ *
+ * @param {string} projectDir - The path to the root directory to be analyzed.
+ * @returns {Promise<{
+ *   graph: Graph,                                 // The constructed data flow graph.
+ *   filesAnalysed: number,                        // Number of files successfully analyzed.
+ *   lookups: {                                    // Stats on identifier lookups.
+ *     resolved: number,                           // Identifiers resolved to a declaration.
+ *     unresolved: number,                         // Identifiers not resolved.
+ *     external: number                            // Identifiers resolved as external (globals).
+ *   },
+ *   skipped: { file: string, reason: string }[]   // Files that could not be parsed and why.
+ * }>}
+ */
+export async function analyse(projectDir: string): Promise<Analysis> {
+  return linkProject(await readProject(projectDir));
+}
+
+/** Steps 0 and 1: find the project's files, then read and walk each one. */
+export async function readProject(projectDir: string): Promise<ProjectRecords> {
   // keep each file's source around so edge clicks can show the actual code
   // at the use site, not just a file:line reference.
   const fileTexts: Record<string, string> = {};
-
-  /** Lines per file, split once — `codeAt` is called for every occurrence of
-   *  every edge, and re-splitting a large source each time is not free. */
-  const fileLines: Record<string, string[]> = {};
-
-  /** The source line (trimmed, truncated) at `file:line`, for edge-click display. */
-  /** Step 3: the expression that changes a value, as one short line of source. */
-  function changeText(file: string, [from, to]: [number, number]): string {
-    const text = (fileTexts[file] ?? "").slice(from, to).replace(/\s+/g, " ").trim();
-    return text.length > 80 ? `${text.slice(0, 77)}...` : text;
-  }
-
-  /** A use's conditions as text, innermost first; `not ` marks one that must be false. */
-  function whenText(file: string, guards: Guard[]): string[] {
-    return guards.map((g) => `${g.not ? "not " : ""}${changeText(file, g.range)}`);
-  }
-
-  function codeAt(file: string, line: number): string {
-    const lines = (fileLines[file] ??= fileTexts[file]?.split("\n") ?? []);
-    const text = lines[line - 1]?.trim() ?? "";
-    return text.length > MAX_SNIPPET ? `${text.slice(0, MAX_SNIPPET)}…` : text;
-  }
 
   // package.json rides along in the same scan: the workspace resolver needs
   // every one of them, and a second walk of the tree would cost more than
@@ -207,6 +222,54 @@ export async function analyse(projectDir: string): Promise<{
     fileTexts[absolutePath] = code;
   }
 
+  return { projectDir, treeResults, fileTexts, skipped };
+}
+
+/** Steps 2 to 5: link the files' records into one graph. It reads `records`
+ *  and never writes into them (see `own` below), so the same records can be
+ *  linked again. */
+export function linkProject(records: ProjectRecords): Analysis {
+  const { projectDir, treeResults, fileTexts, skipped } = records;
+  if (process.env.VENA_FREEZE) deepFreeze(treeResults);
+
+  /** Lines per file, split once — `codeAt` is called for every occurrence of
+   *  every edge, and re-splitting a large source each time is not free. */
+  const fileLines: Record<string, string[]> = {};
+
+  /** The source line (trimmed, truncated) at `file:line`, for edge-click display. */
+  /** Step 3: the expression that changes a value, as one short line of source. */
+  function changeText(file: string, [from, to]: [number, number]): string {
+    const text = (fileTexts[file] ?? "").slice(from, to).replace(/\s+/g, " ").trim();
+    return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+  }
+
+  /** A use's conditions as text, innermost first; `not ` marks one that must be false. */
+  function whenText(file: string, guards: Guard[]): string[] {
+    return guards.map((g) => `${g.not ? "not " : ""}${changeText(file, g.range)}`);
+  }
+
+  function codeAt(file: string, line: number): string {
+    const lines = (fileLines[file] ??= fileTexts[file]?.split("\n") ?? []);
+    const text = lines[line - 1]?.trim() ?? "";
+    return text.length > MAX_SNIPPET ? `${text.slice(0, MAX_SNIPPET)}…` : text;
+  }
+
+
+  // Linking never writes into a file's own results (treeResults). A live graph
+  // links the same results again after every edit, and anything written into
+  // them would be there twice the next time. What linking adds goes on the
+  // graph node it makes for a declaration instead: a copy that owns its arrays
+  // (uses, returns), made the first time linking adds something. Its id is set
+  // in step 3, so the key order matches the node a declaration always made.
+  const nodeOf = new Map<Binding, GraphNode>();
+  const own = (b: Binding): GraphNode => {
+    let node = nodeOf.get(b);
+    if (!node) {
+      node = { ...b, uses: [...b.uses], ...(b.returns && { returns: b.returns.map(copyReturn) }) } as GraphNode;
+      nodeOf.set(b, node);
+    }
+    return node;
+  };
   // Step 2: for each file, for each import declaration, find the real
   // declaration in the source file and move the uses onto it.
   const analysedFiles = new Set(Object.keys(treeResults));
@@ -334,7 +397,7 @@ export async function analyse(projectDir: string): Promise<{
         deferredLandings.set(nodeId(binding.file, d.id), { fn: realDec, argIndex: d.argIndex, key: d.key });
       }
 
-      realDec.uses.push(...binding.uses);
+      own(realDec).uses.push(...binding.uses);
     }
   }
 
@@ -486,14 +549,14 @@ export async function analyse(projectDir: string): Promise<{
       for (const method of methods) {
         const use = methods.length === 1 ? d.use
           : { ...d.use, ...(d.use.feeds && { feeds: d.use.feeds.map((f) => ({ ...f, inferred: true })) }) };
-        attachUse(method, use, d.inReturnStatement, d.fn);
+        attachUse(own(method), { ...use }, d.inReturnStatement, d.fn && own(d.fn));
       }
     }
     // `o.x` read: the field, or the method when it isn't called.
     for (const d of fileResults.deferredMemberReads) {
       const cls = classOfReceiver(d.receiver);
       const member = cls && (fieldOfClass(cls, d.member) ?? methodOfClass(cls, d.member));
-      if (member) attachUse(member, d.use, d.inReturnStatement, d.fn);
+      if (member) attachUse(own(member), { ...d.use }, d.inReturnStatement, d.fn && own(d.fn));
     }
     // `o.x = v` writes field `x`; `o.f[k] = v` writes through field `f`.
     for (const d of fileResults.deferredMemberWrites) {
@@ -556,23 +619,6 @@ export async function analyse(projectDir: string): Promise<{
     }));
   };
 
-  for (const fileResults of Object.values(treeResults)) {
-    for (const declaration of [...fileResults.declarations, ...fileResults.globals.values()]) {
-      for (const use of declaration.uses) {
-        if (!use.feeds?.some((fed) => fed.start < 0)) continue;
-        // One entry per target, proven if any route to it was — the same rule
-        // the engine applies to its own placeholders.
-        const byTarget = new Map<string, Feed>();
-        for (const fed of use.feeds.flatMap(expandDeferred)) {
-          const key = nodeId(fed.file, fed.start);
-          const seen = byTarget.get(key);
-          if (!seen || (seen.inferred && !fed.inferred)) byTarget.set(key, fed);
-        }
-        use.feeds = [...byTarget.values()];
-      }
-    }
-  }
-
   // Step 3: move the declarations into a flat "nodes" array:
   // every declaration from every file, uses already attached.
   const graph: Graph = { root: projectDir, nodes: [], edges: [] };
@@ -586,12 +632,14 @@ export async function analyse(projectDir: string): Promise<{
       if (declaration.kind === "import") continue;
 
       // A return's conditions, as text (see `Use.when`).
-      for (const returned of declaration.returns ?? []) {
+      for (const returned of own(declaration).returns ?? []) {
         for (const at of returned.at ?? []) {
           if (at.when) at.when = whenText(declaration.file, at.when as Guard[]);
         }
       }
-      graph.nodes.push({ ...declaration, id: nodeId(declaration.file, declaration.start) });
+      const node = own(declaration);
+      node.id = nodeId(declaration.file, declaration.start);
+      graph.nodes.push(node);
     }
   }
 
@@ -612,6 +660,22 @@ export async function analyse(projectDir: string): Promise<{
       node.uses.push(...binding.uses);
     }
   }
+
+  for (const node of graph.nodes) {
+    node.uses.forEach((use, i) => {
+      if (!use.feeds?.some((fed) => fed.start < 0)) return;
+      // One entry per target, proven if any route to it was — the same rule
+      // the engine applies to its own placeholders.
+      const byTarget = new Map<string, Feed>();
+      for (const fed of use.feeds.flatMap(expandDeferred)) {
+        const key = nodeId(fed.file, fed.start);
+        const seen = byTarget.get(key);
+        if (!seen || (seen.inferred && !fed.inferred)) byTarget.set(key, fed);
+      }
+      node.uses[i] = { ...use, feeds: [...byTarget.values()] };
+    });
+  }
+
 
   // Step 4: read the feeds stamped on each use: the use's owning declaration is
   // the thing being used, and use.feeds names the declaration that use flows into.
@@ -669,7 +733,11 @@ export async function analyse(projectDir: string): Promise<{
   }
   // The conditions are on the occurrences now; dropped from the uses so the
   // graph doesn't carry them twice.
-  for (const node of graph.nodes) for (const use of node.uses) delete use.when;
+  for (const node of graph.nodes) node.uses = node.uses.map((use) => {
+    if (!use.when) return use;
+    const { when: _when, ...rest } = use;
+    return rest;
+  });
   // Stamped only when true, so a proven edge keeps the shape it always had.
   for (const [key, edge] of edgesByKey) {
     if (allInferred.get(key)) edge.inferred = true;
@@ -683,6 +751,30 @@ export async function analyse(projectDir: string): Promise<{
   // Step 5: calls made through a value, now that the whole graph exists.
   functionValues(graph, Object.values(treeResults).flatMap((r) => r.valueCalls), (holder) => linkedImports.get(holder));
   pruneCallEnds(graph);
+  // A function's params and slots hold its parameters' bindings, written out
+  // again in full. Linking added to the parameter nodes, not the records, so
+  // these show those nodes (less the id, as the records they held never had one).
+  // One copy per parameter, shared by the params list and every slot.
+  const views = new Map<Binding, Binding>();
+  const linkedView = (b: Binding): Binding => {
+    const linked = nodeOf.get(b);
+    if (!linked) return b;
+    let view = views.get(b);
+    if (!view) {
+      const { id: _id, ...rest } = linked;
+      views.set(b, view = rest);
+    }
+    return view;
+  };
+  for (const node of graph.nodes) {
+    if (node.params) node.params = node.params.map(linkedView);
+    if (node.slots) node.slots = node.slots.map((slot) => ({
+      ...slot,
+      names: slot.names.map(linkedView),
+      ...(slot.keys && { keys: Object.fromEntries(Object.entries(slot.keys).map(([k, bs]) => [k, bs.map(linkedView)])) }),
+      ...(slot.restKey && { restKey: linkedView(slot.restKey) }),
+    }));
+  }
 
   // Imports, so an address can name data by the name a file imports it as.
   graph.imports = [];
@@ -736,8 +828,8 @@ function pruneCallEnds(graph: Graph): void {
   // A use that only fed a dropped end is a plain use again (see usesLine).
   if (dropped.size === 0) return;
   for (const node of graph.nodes) {
-    for (const use of node.uses) {
-      if (use.feeds) use.feeds = use.feeds.filter((fed) => !dropped.has(`${node.id}>${nodeId(fed.file, fed.start)}`));
-    }
+    node.uses = node.uses.map((use) => use.feeds
+      ? { ...use, feeds: use.feeds.filter((fed) => !dropped.has(`${node.id}>${nodeId(fed.file, fed.start)}`)) }
+      : use);
   }
 }
