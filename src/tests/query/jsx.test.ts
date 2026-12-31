@@ -193,3 +193,19 @@ test("jsx: with props from a variable, its fields and the children both reach th
     const fromOpts = await reachIn(files, "send.ts:3:opts");
     expect(fromOpts).toContain("tpl.ts:t@2");
 });
+
+// A spread child is a list of children, so even alone it makes an array: it
+// still has to reach `children`, through the same `inner` Box reads.
+test("jsx: a spread child (createElement(C, null, ...kids)) reaches children", async () => {
+    const found = await reachIn({
+        "tpl.ts": CARDS,
+        "send.ts": lines(
+            "import { createElement } from 'react';",                       // 1
+            "import { Box } from './tpl';",                                  // 2
+            "export function page(kids: string[]) {",                        // 3
+            "  return createElement(Box, null, ...kids);",                   // 4
+            "}",
+        ),
+    }, "send.ts:3:kids");
+    expect(found).toContain("tpl.ts:inner@7");
+});
