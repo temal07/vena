@@ -101,6 +101,14 @@ function wrapped(into: Into, held: Path): Path {
 /** Where `held` came from, if it was stored under `into`: undefined when it
  *  was another property; anything, past an open path's known part. */
 function unwrapped(held: Path, into: Into): Path | undefined {
+    // Stored as an element (`m.set(k, v)`, `xs.push(v)`): an element is at a
+    // position or an unknown key, never at a named property of the collection.
+    // Asked for `.run` of a Map, `[]` matched it as any one property, and `v`
+    // was taken whole — so `m.get(k).run(x)`, reached through a return that
+    // keeps what we hold, looked like a call of v itself.
+    for (let i = 0; i < Math.min(held.length, into.keys.length); i++) {
+        if (into.keys[i] === "[]" && held[i] !== "[]" && !/^\d+$/.test(held[i]!)) return undefined;
+    }
     const rest = peeled(held, into.keys);
     if (rest === undefined) return undefined;
     return into.open && held.length > into.keys.length ? [] : rest;
