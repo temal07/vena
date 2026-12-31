@@ -3,6 +3,7 @@
  * method and field it could reach is known.
  */
 import type { TSESTree } from "@typescript-eslint/typescript-estree";
+import { isAbsolute } from "path";
 import { KNOWN_GLOBALS } from "../globals";
 import type { Binding, Results, ValueCall } from "../types";
 import { elementStore, resolveSite, valueCalleeOf } from "./classes";
@@ -149,7 +150,7 @@ export function resolvePendingCalls(results: Results, fieldAnswers: Map<number, 
             // for `handlers.save(x)` above, used only if no parameter is found.
             // Only an import of our own files (rewritten to a path): a
             // package's holds no code of ours.
-            const ours = callee.source?.startsWith("/") === true;
+            const ours = callee.source !== undefined && isAbsolute(callee.source);
             const through = ours && !call.storeTarget && !call.storeOn ? valueCallAt(call.site) : undefined;
             const slot = through ? slotFor(call.site) : undefined;
             if (through && slot) through.args.push({ argIndex: call.argIndex, ...(call.key !== undefined && { key: call.key }), slot });
