@@ -16,7 +16,7 @@ Requires [Bun](https://bun.sh).
 git clone https://github.com/temal07/vena
 cd vena
 bun install
-bun link        # puts `vena`, `vena-trace` and `vena-map` on your PATH
+bun link        # puts `vena`, `vena-trace`, `vena-map` and `vena-mcp` on your PATH
 ```
 
 ## Usage
@@ -189,6 +189,25 @@ vena-map --open     # as a page in the browser
 - **where data leaves your code**: calls into packages, Node or Bun, or the browser.
 
 It builds its picture when you run it and doesn't need `graph.json`. `--html FILE` writes the page somewhere instead of opening it, and `--tests` counts test files as part of the project.
+
+### 4. Let Claude Code use it: `vena-mcp`
+
+`vena-mcp` is a small MCP server that gives Claude Code two tools on top of a graph:
+
+- **`vena_find`**: a question in plain words, like "the 'amount' argument of 'Invoice.charge'". It lists the best matches with their addresses and traces the first when it's clearly ahead.
+- **`vena_trace`**: an address (`file:line:name`, `file:name` or `file:line`), traced the same way `vena-trace` does.
+
+Both take `back: true` to ask where a value comes from, and `depth`, `max` and `tests` like the flags of the same names. Under the hood each runs `vena-trace --plain`, so the answers are the same as on the command line.
+
+To set it up, build a graph of your project, then add the server from that project's folder:
+
+```bash
+cd your-project
+vena                                                  # writes graph.json
+claude mcp add vena -- vena-mcp "$PWD/graph.json"
+```
+
+Without `bun link`, point at the file instead: `claude mcp add vena -- bun /path/to/vena/src/scripts/mcp/server.ts "$PWD/graph.json"`. The server is added for this project only (Claude Code's default `local` scope); pass `-s user` to `claude mcp add` to have it everywhere, but the graph is still one project's. Run `vena` again after big changes so the graph stays current; the server reads the file on every call, so there's no need to restart it.
 
 ## Does it help AI agents?
 
