@@ -16,7 +16,7 @@ Requires [Bun](https://bun.sh).
 git clone https://github.com/temal07/vena
 cd vena
 bun install
-bun link        # puts `vena`, `vena-trace`, `vena-map` and `vena-mcp` on your PATH
+bun link        # puts `vena`, `vena-trace`, `vena-flow`, `vena-map` and `vena-mcp` on your PATH
 ```
 
 ## Usage
@@ -190,6 +190,19 @@ vena-map --open     # as a page in the browser
 
 It builds its picture when you run it and doesn't need `graph.json`. `--html FILE` writes the page somewhere instead of opening it, and `--tests` counts test files as part of the project.
 
+#### `vena-flow`: the big picture first (new)
+
+```bash
+cd your-project
+vena-flow           # opens in the browser
+```
+
+One screen with the project's main parts (at most nine, chosen from its folders), arrows for the data that moves between them, and the outside code data comes in from and goes out to. Click a part, an arrow or a name to see what moves and the lines of code behind it. Dashed arrows are mostly guesses. Files git ignores are left out. So are tests and separate packages nothing else uses; the page lists those, and the imports it couldn't follow.
+
+**Ask about the code** in the box at the top, like "how does a booking get saved?". The parts involved light up, the steps are numbered, and each one links to its line. The [Claude Code](https://claude.com/claude-code) installed on your computer answers, so the code it reads goes to Claude and questions count towards your usage (`--model NAME` picks the model; the default is `sonnet`). It can read the project and use Vena, but not edit, run commands or go online. Vena drops any step that points at a line that doesn't exist; it doesn't check that the explanation is right. After the first question the box moves into a sidebar with the whole conversation: drag its edge to resize it, or its top bar to move it to the other side. Keep `vena-flow` running while you ask, and press Ctrl+C to stop it.
+
+`--html FILE` writes the page instead of opening it, without the question box. Opening a part to see its files and functions isn't there yet.
+
 ### 4. Let Claude Code use it: `vena-mcp`
 
 `vena-mcp` is a small MCP server that gives Claude Code two tools on top of a graph:
@@ -252,6 +265,7 @@ This is a small benchmark, built by the author, so treat it as early evidence. T
 | `src/scripts/query/` | `vena-trace`: reading the graph, resolving a target, the traversal, and the layouts: `plain.ts` for agents, and for people `view.ts` (what to show), drawn by `pretty.ts` in the terminal and `html.ts` in the browser. |
 | `src/scripts/mcp/` | `vena-mcp`: the MCP server (`server.ts`). |
 | `src/scripts/live/` | The graph behind `vena-mcp --live`: keeping it current (`project.ts`), the background process that holds it (`server.ts`), and how agents find that process (`client.ts`, `address.ts`). |
+| `src/scripts/overview/` | `vena-flow`: the main parts of a project and the data between them (`build.ts`), its page, the local server behind it (`serve.ts`), and the questions passed to Claude Code (`assistant.ts`). |
 | `src/scripts/map/` | `vena-map`: the broad map of a project (`build.ts`) and its page. |
 | `src/scripts/values/` | `--values`: which steps to watch, the probes (`instrument.ts`), the test-run preload that records values (`preload.ts`), and short previews of them. |
 | `src/scripts/flow.ts` | The `vena` command. |

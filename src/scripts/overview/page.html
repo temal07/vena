@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+/* One picture, left to right: what comes in, the parts, what goes out. Details slide in on a click. */
+:root {
+  --bg: #ffffff; --ink: #10162b; --muted: #586079; --line: #e1e4ec; --chip: #f0f2f8; --link: #2a49d6;
+  --b0: #e4eaff; --b0-ink: #10162b; --b1: #b3c4ff; --b1-ink: #10162b; --b2: #2a49d6; --b2-ink: #ffffff;
+  --flow: #9aa5c4; --in: #008563; --out: #cf4a12;
+  --sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) { :root {
+  --bg: #0e1222; --ink: #f1f3fb; --muted: #a3abc4; --line: #283050; --chip: #1b2239; --link: #9db1ff;
+  --b0: #1f294b; --b0-ink: #f1f3fb; --b1: #34479c; --b1-ink: #ffffff; --b2: #4a66ea; --b2-ink: #ffffff;
+  --flow: #66719a; --in: #1fb088; --out: #f0743a; color-scheme: dark; } }
+* { box-sizing: border-box; min-width: 0; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 15px/1.5 var(--sans); display: grid; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr); }
+body > header, body > main, body > footer { grid-column: 1; }
+body.open { grid-template-columns: minmax(0, 1fr) var(--side, min(400px, 42vw)); }
+body.open.left { grid-template-columns: var(--side, min(400px, 42vw)) minmax(0, 1fr); } .open.left > header, .open.left > main, .open.left > footer { grid-column: 2; }
+button { font: inherit; color: inherit; text-align: left; cursor: pointer; background: none; border: 0; padding: 0; }
+:focus-visible { outline: 3px solid var(--link); outline-offset: 3px; }
+code { font-family: var(--mono); }
+header { padding: 28px 40px 8px; }
+h1 { margin: 0; font-size: 38px; line-height: 1.1; font-weight: 700; letter-spacing: -.025em; }
+header p { margin: 6px 0 0; font-size: 17px; color: var(--muted); } header p b { color: var(--ink); font-weight: 600; }
+footer { padding: 10px 40px 20px; font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 20px; } footer button { text-decoration: underline; text-underline-offset: 3px; }
+
+main { display: grid; grid-template-columns: 150px minmax(0, 1fr) 150px; gap: 36px; padding: 16px 40px; }
+.side { align-self: center; display: flex; flex-direction: column; gap: 2px; } .side h2 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+.side.out { text-align: right; } .side.out button { text-align: right; }
+.side button { font-size: 14px; color: var(--muted); padding: 4px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side button:hover, .side .on { color: var(--ink); text-decoration: underline; text-underline-offset: 4px; } .side .on { font-weight: 600; }
+.side p { margin: 0; font-size: 13px; color: var(--muted); }
+#ask { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; max-width: 760px; } #ask[hidden] { display: none; }
+#ask input { flex: 1 1 260px; font: inherit; font-size: 16px; color: var(--ink); background: var(--chip); border: 1px solid var(--line); border-radius: 10px; padding: 11px 14px; }
+#ask input::placeholder { color: var(--muted); } #ask button { background: var(--b2); color: var(--b2-ink); font-weight: 600; border-radius: 10px; padding: 11px 18px; }
+#ask button { flex: none; } #reopen { margin-top: 14px; color: var(--link); }
+.steps { list-style: none; margin: 18px 0 0; padding: 0; } .steps li { padding: 14px 0; border-top: 1px solid var(--line); font-size: 14px; } .steps b { font-size: 15px; } .steps a { color: var(--link); font-size: 13px; overflow-wrap: anywhere; }
+.steps li > code { display: block; background: var(--chip); border-radius: 8px; padding: 8px 10px; margin: 6px 0; font-size: 13px; overflow-wrap: anywhere; }
+#stage { position: relative; min-height: 440px; } #stage svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.part { position: absolute; border-radius: 14px; padding: 14px 18px; display: flex; flex-direction: column; justify-content: center; transition: opacity .15s; }
+.part b { font-size: 21px; line-height: 1.2; font-weight: 650; letter-spacing: -.01em; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.part span { font-size: 13.5px; opacity: .82; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.part.told { overflow: hidden; } .part.told span { white-space: normal; line-height: 1.35; margin-top: 4px; opacity: 1; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; flex: none; }
+.part.l0 { background: var(--b0); color: var(--b0-ink); } .part.l1 { background: var(--b1); color: var(--b1-ink); } .part.l2 { background: var(--b2); color: var(--b2-ink); }
+.part.on { box-shadow: 0 0 0 3px var(--bg), 0 0 0 6px var(--ink); } .dim { opacity: .2; }
+.line { fill: none; stroke: var(--c); } .head { fill: var(--c); } .hit { fill: none; stroke: transparent; stroke-width: 20; cursor: pointer; }
+
+.panel { display: none; position: relative; grid-column: 2; grid-row: 1 / 4; border-left: 1px solid var(--line); background: var(--bg); } .open .panel { display: flex; flex-direction: column; }
+.left .panel { grid-column: 1; border-left: 0; border-right: 1px solid var(--line); } .moving .panel { z-index: 5; box-shadow: 0 12px 50px rgb(0 0 0 / .3); } .moving, .sizing { user-select: none; }
+#grip { position: absolute; z-index: 2; inset: 0 auto 0 -6px; width: 12px; cursor: col-resize; touch-action: none; } .left #grip { inset: 0 -6px 0 auto; }
+#grip::after { content: ""; position: absolute; inset: 0 5px; } #grip:hover::after, .sizing #grip::after { background: var(--link); }
+#bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 24px; border-bottom: 1px solid var(--line); cursor: grab; touch-action: none; font-weight: 600; } .moving #bar { cursor: grabbing; } #bar button { color: var(--link); font-weight: 400; }
+#view { flex: 1; overflow: auto; padding: 22px 24px; }
+.panel #ask { margin: 0; padding: 14px 24px 18px; border-top: 1px solid var(--line); max-width: none; flex-wrap: nowrap; }
+.turn + .turn { margin-top: 30px; padding-top: 26px; border-top: 1px solid var(--line); } .asked { margin: 0 0 10px !important; background: var(--chip); border-radius: 10px; padding: 9px 13px; overflow-wrap: anywhere; } .show { color: var(--link); font-size: 14px; }
+.open main { grid-template-columns: minmax(0, 1fr); } .open .side { display: none; }
+.panel h2 { margin: 0; font-size: 26px; line-height: 1.15; letter-spacing: -.02em; overflow-wrap: anywhere; } .panel h3 { margin: 26px 0 8px; font-size: 15px; } .panel p { margin: 8px 0; }
+.muted { color: var(--muted); font-size: 14px; } .back { color: var(--link); float: right; }
+.list { list-style: none; margin: 0; padding: 0; } .go { width: 100%; padding: 9px 0; border-bottom: 1px solid var(--line); font-weight: 600; } .go:hover { color: var(--link); }
+.go .n { float: right; color: var(--muted); font-size: 13px; font-weight: 400; } .go .what { display: block; font-size: 13.5px; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; } .chips span { background: var(--chip); border-radius: 6px; padding: 2px 8px; font-size: 13.5px; overflow-wrap: anywhere; } .chips i { color: var(--muted); font-style: normal; }
+.ex { padding: 12px 0; font-size: 14px; } .ex code.src { display: block; background: var(--chip); border-radius: 8px; padding: 8px 10px; margin: 6px 0; font-size: 13px; overflow-wrap: anywhere; } .ex a { color: var(--link); font-size: 13px; overflow-wrap: anywhere; }
+.said { font-size: 19px; line-height: 1.4; letter-spacing: -.01em; font-weight: 600; }
+.guess { color: var(--out); font-size: 13px; }
+
+@media (max-width: 1100px) { main { grid-template-columns: minmax(0, 1fr); } .side { display: none; } header, footer, main { padding-inline: 24px; } }
+@media (max-width: 760px) {
+  html, body { height: auto; } body.open, body.open.left { grid-template-columns: minmax(0, 1fr); } .open.left > header, .open.left > main, .open.left > footer { grid-column: 1; } body.open { padding-bottom: 65vh; } #grip { display: none; } #bar { cursor: default; } #stage { display: flex; flex-direction: column; gap: 10px; } #stage svg { display: none; } .part { position: static; width: auto !important; height: auto !important; }
+  .panel { position: fixed; inset: 35vh 0 0; background: var(--bg); border: 0; border-top: 2px solid var(--ink); z-index: 5; }
+}
+@media (prefers-reduced-motion: reduce) { .part { transition: none; } }
+</style>
+</head>
+<body>
+<header><h1 id="title"></h1><p id="lead"></p>
+  <form id="ask" hidden><input id="question" aria-label="Ask about this code" autocomplete="off" maxlength="2000" placeholder="Ask about this code, like: how does a request get handled?"><button id="send">Ask</button></form>
+  <button id="reopen" data-reopen hidden>Show your questions</button>
+</header>
+<main>
+  <section class="side" id="in"></section>
+  <div id="stage"><svg id="lines" aria-hidden="true"></svg></div>
+  <section class="side out" id="out"></section>
+</main>
+<footer id="foot"></footer>
+<aside class="panel" id="panel">
+  <div id="grip" role="separator" aria-orientation="vertical" aria-label="Sidebar width" tabindex="0"></div>
+  <div id="bar" title="Drag to the other side"><span id="name"></span><button data-reset>Close</button></div>
+  <div id="view" aria-live="polite"></div>
+</aside>
+<script>
+const F = /*__FLOW__*/null;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const num = (n) => n.toLocaleString("en-US");
+const count = (n, one, many = one + "s") => `${num(n)} ${n === 1 ? one : many}`;
+const P = Object.fromEntries(F.parts.map((p) => [p.id, p]));
+const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
+let editor = "cursor";
+try { editor = localStorage.getItem("vena-editor") || editor; } catch {}
+
+/** What is looked at: { part }, { pair }, { ext: [name, "in" | "out"] }, { answer }, { about } or nothing. */
+let chosen = {}, hovered = null;
+const pairs = new Map();
+for (const f of F.flows) { const key = [f.from, f.to].sort().join("\n"); (pairs.get(key) ?? pairs.set(key, { key, flows: [] }).get(key)).flows.push(f); }
+/** How much an arrow counts: what is proven, and a little for the guesses. */
+const weigh = (f) => f.count - f.guesses + f.guesses / 10;
+for (const p of pairs.values()) p.flows.sort((a, b) => weigh(b) - weigh(a));
+/** At rest: the biggest flows, one way per two parts. */
+const RESTING = [...pairs.values()].map((p) => p.flows[0]).sort((a, b) => weigh(b) - weigh(a)).slice(0, 6);
+const TOP = Math.sqrt(RESTING[0] ? weigh(RESTING[0]) : 1) || 1;
+
+/* ---- columns: parts that use others on the left, the ones they use on the right */
+const through = {}, score = {};
+for (const p of F.parts) {
+  let up = 0, all = 0;
+  for (const f of F.flows) {
+    if (f.from !== p.id && f.to !== p.id) continue;
+    const handed = f.count - 2 * f.results;
+    up += f.from === p.id ? handed : -handed; all += f.count;
+  }
+  through[p.id] = all; score[p.id] = all ? up / all : 0;
+}
+const most = Math.max(1, ...Object.values(through));
+const cols = [], N = F.parts.length, wide = N >= 5 ? 3 : Math.min(N, 2);
+const sorted = [...F.parts].sort((a, b) => score[b.id] - score[a.id]);
+for (let c = 0, at = 0; c < wide; c++) { const n = Math.ceil((N - at) / (wide - c)); cols.push(sorted.slice(at, at + n)); at += n; }
+const permutations = (xs) => xs.length < 2 ? [xs] : xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((r) => [x, ...r]));
+const cell = () => Object.fromEntries(cols.flatMap((c, x) => c.map((p, y) => [p.id, [x, (y + .5) / c.length]])));
+const cost = () => { const at = cell(); let t = 0; for (const f of F.flows) t += Math.sqrt(weigh(f)) * (at[f.from][1] - at[f.to][1]) ** 2; return t; };
+for (let pass = 0; pass < 4; pass++) cols.forEach((c, x) => {
+  let best = Infinity, order = c;
+  for (const option of permutations(c)) { cols[x] = option; const t = cost(); if (t < best - 1e-9) { best = t; order = option; } }
+  cols[x] = order;
+});
+
+/* ---- words around the picture */
+const big = RESTING[0];
+$("title").textContent = F.project;
+$("lead").innerHTML = big ? `Most data moves from <b>${esc(P[big.from].name)}</b> to <b>${esc(P[big.to].name)}</b>. Point at a part to see what it gets and gives.` : "No data was found moving between these parts.";
+{
+  const all = F.flows.reduce((n, f) => n + f.count, 0), guesses = F.flows.reduce((n, f) => n + f.guesses, 0), missed = F.unfollowed.reduce((n, u) => n + u.imports, 0);
+  $("foot").innerHTML = [count(F.files, "file"), F.flows.length > RESTING.length ? `showing the ${RESTING.length} biggest flows` : "", all ? `${Math.round(100 * (all - guesses) / all)}% proven, the rest guessed` : "", missed ? `${count(missed, "import")} not followed` : ""].filter(Boolean).map((t) => `<span>${t}</span>`).join("") + `<button data-about>About this picture</button>`;
+}
+for (const p of F.parts) {
+  const el = document.createElement("button"), t = Math.sqrt(through[p.id] / most);
+  el.className = `part l${t > .8 ? 2 : t > .45 ? 1 : 0}`; el.dataset.part = p.id; el.innerHTML = `<b>${esc(p.name)}</b><span></span>`;
+  $("stage").append(el);
+}
+function renderSides() {
+  for (const [way, title, none] of [["in", "Data comes in from", "Nothing found"], ["out", "Data goes out to", "Nothing found"]]) {
+    const list = F.outside.map((o) => [o.name, sum(way === "in" ? o.gives : o.takes)]).filter(([, n]) => n).sort((a, b) => b[1] - a[1]).slice(0, 7);
+    $(way).innerHTML = `<h2>${title}</h2>` + (list.length ? list.map(([name]) => `<button data-ext="${esc(name)}" data-way="${way}" title="${esc(name)}">${esc(name)}</button>`).join("") : `<p>${none}</p>`);
+  }
+}
+
+/* ---- the picture */
+function draw() {
+  const at = hovered ?? chosen, stage = $("stage"), W = stage.clientWidth, H = stage.clientHeight;
+  const gap = 46, cw = Math.min(W * (wide === 3 ? .245 : .36), 300), step = wide > 1 ? (W - cw) / (wide - 1) : 0;
+  // Every block gets the same start, then height by its code; the fullest column sets the scale.
+  const grow = (p) => p.lines, least = 84, tallest = 230;
+  const k = Math.max(0, Math.min((tallest - least) / Math.max(1, ...F.parts.map(grow)), ...cols.map((c) => (H - gap * (c.length - 1) - least * c.length) / c.reduce((n, p) => n + grow(p), 0))));
+  const box = {}, where = {};
+  cols.forEach((c, x) => {
+    const hs = c.map((p) => least + k * grow(p)), room = (H - hs.reduce((a, b) => a + b, 0)) / c.length;
+    let y = room / 2;
+    c.forEach((p, i) => { box[p.id] = { x: wide > 1 ? x * step : (W - cw) / 2, y, w: cw, h: hs[i] }; where[p.id] = [x, i]; y += hs[i] + room; });
+  });
+  // An answer's path: an arrow wherever one step is in another part than the last.
+  const hops = new Map();
+  if (at.answer?.kind === "path") at.answer.steps.filter((s) => P[s.part]).forEach((s, i, all) => {
+    const from = all[i - 1]?.part;
+    if (!from || from === s.part) return;
+    const seen = F.flows.some((f) => f.from === from && f.to === s.part && f.guesses < f.count);
+    hops.set(`${from}\n${s.part}`, { from, to: s.part, count: 1, guesses: seen ? 0 : 1, results: 0, names: [] });
+  });
+  const flows = at.answer ? [...hops.values()] : at.part ? F.flows.filter((f) => f.from === at.part || f.to === at.part) : at.pair ? pairs.get(at.pair).flows : at.ext ? [] : RESTING;
+  const ports = {}, plans = flows.map((f) => {
+    const a = where[f.from], b = where[f.to], plan = { f };
+    for (const [end, me, other, id, oid] of [["s", a, b, f.from, f.to], ["e", b, a, f.to, f.from]]) {
+      const side = me[0] < other[0] ? 1 : me[0] > other[0] ? -1 : me[0] === wide - 1 && wide > 1 ? -1 : 1;
+      plan[end] = { side, x: box[id].x + (side > 0 ? cw : 0) };
+      (ports[id + "\n" + side] ??= []).push({ set: (y) => { plan[end].y = y; }, to: box[oid].y + box[oid].h / 2 + (end === "s" ? 0 : 1) });
+    }
+    return plan;
+  });
+  for (const [key, list] of Object.entries(ports)) { const b = box[key.split("\n")[0]]; list.sort((p, q) => p.to - q.to).forEach((p, i) => p.set(b.y + b.h * (i + 1) / (list.length + 1))); }
+  const used = {};
+  $("lines").innerHTML = plans.map(({ f, s, e }) => {
+    const [ca, ia] = where[f.from], [cb, ib] = where[f.to], width = at.answer ? 5 : 2 + 7 * Math.min(1, Math.sqrt(weigh(f)) / TOP);
+    const color = at.part ? (f.to === at.part ? "var(--in)" : "var(--out)") : at.pair || at.answer ? "var(--link)" : "var(--flow)";
+    const size = 8 + width, sx = s.x + s.side * 4, ex = e.x + e.side * (size + 3);
+    let d = `M${sx},${s.y}`;
+    if (ca === cb) { const out = s.side * Math.min(34 + 22 * Math.abs(ia - ib), (step - cw) * .8 || 60); d += `C${sx + out},${s.y} ${ex + out},${e.y} ${ex},${e.y}`; }
+    else {
+      let x = sx, y = s.y; const dir = Math.sign(cb - ca);
+      const curve = (nx, ny) => { const m = (x + nx) / 2; d += `C${m},${y} ${m},${ny} ${nx},${ny}`; x = nx; y = ny; };
+      for (let c = ca + dir; c !== cb; c += dir) {
+        // Pass the column in between through a gap, each line in a lane of its own.
+        const bs = cols[c].map((p) => box[p.id]), ways = [bs[0].y - 20, ...bs.slice(1).map((b, i) => (bs[i].y + bs[i].h + b.y) / 2), bs.at(-1).y + bs.at(-1).h + 20];
+        const want = (s.y + e.y) / 2, price = (i) => Math.abs(ways[i] - want) + 50 * (used[`${c}:${i}`] ?? 0);
+        const i = ways.map((_, i) => i).sort((p, q) => price(p) - price(q))[0], n = used[`${c}:${i}`] = (used[`${c}:${i}`] ?? 0) + 1;
+        const wy = ways[i] + (n % 2 ? -1 : 1) * 13 * Math.floor(n / 2);
+        curve(dir > 0 ? bs[0].x : bs[0].x + cw, wy); x = dir > 0 ? bs[0].x + cw : bs[0].x; d += `L${x},${wy}`;
+      }
+      curve(ex, e.y);
+    }
+    const tip = e.x + e.side * 4, h = size * .62;
+    return `<g style="--c:${color}"><path class="line" d="${d}" stroke-width="${width}" ${f.guesses > f.count / 2 ? 'stroke-dasharray="8 7"' : ""}/><path class="head" d="M${tip},${e.y}L${tip + e.side * size},${e.y - h}V${e.y + h}Z"/><path class="hit" d="${d}" data-pair="${esc([f.from, f.to].sort().join("\n"))}"/></g>`;
+  }).join("");
+
+  const ext = at.ext && F.outside.find((o) => o.name === at.ext[0]), side = ext && (at.ext[1] === "in" ? ext.gives : ext.takes);
+  const near = at.part ? new Set([at.part, ...flows.flatMap((f) => [f.from, f.to])]) : at.pair ? new Set(at.pair.split("\n")) : ext ? new Set(Object.keys(side)) : at.answer?.steps.length ? new Set(at.answer.steps.map((s) => s.part)) : null;
+  const mineOf = (id) => at.answer?.steps.map((s, i) => [s, i + 1]).filter(([s]) => s.part === id) ?? [];
+  const say = (f) => f.names.slice(0, 2).map((n) => n.name).join(", ");
+  for (const el of document.querySelectorAll(".part")) {
+    const id = el.dataset.part, b = box[id], got = flows.find((f) => f.from === at.part && f.to === id), gave = flows.find((f) => f.to === at.part && f.from === id);
+    Object.assign(el.style, { left: `${b.x}px`, top: `${b.y}px`, width: `${b.w}px`, height: `${b.h}px` });
+    el.classList.toggle("on", id === at.part); el.classList.toggle("told", mineOf(id).length > 0); el.classList.toggle("dim", !!near && !near.has(id));
+    // While one part is looked at, the others say what they trade with it.
+    const mine = mineOf(id);
+    const lines = mine.length ? [...mine.slice(0, 3).map(([s, n]) => `${n}. ${s.what.replace(/`/g, "")}`), ...(mine.length > 3 ? [`and ${mine.length - 3} more`] : [])] : at.part && id !== at.part ? [gave && `gives ${say(gave)}`, got && `gets ${say(got)}`].filter(Boolean) : ext && near.has(id) ? [count(side[id], "value")] : [P[id].inside.map((i) => i.name.split("/").pop()).filter((n) => !P[id].name.split(/, | \+ /).includes(n)).slice(0, 3).join(", ")].filter(Boolean);
+    for (const old of el.querySelectorAll("span")) old.remove();
+    for (const t of lines) { const s = document.createElement("span"); s.textContent = t; el.append(s); }
+  }
+  for (const el of document.querySelectorAll("[data-ext]")) {
+    const o = F.outside.find((x) => x.name === el.dataset.ext);
+    el.classList.toggle("dim", !!at.part && !(el.dataset.way === "in" ? o.gives : o.takes)[at.part]);
+  }
+}
+
+/* ---- the panel */
+const link = (e) => `<a href="${editor}://file${encodeURI(F.root + "/" + e.file)}:${e.line}">${esc(e.file)}:${e.line}</a>`;
+const names = (f, n) => esc(f.names.slice(0, n).map((x) => x.name).join(", ")) + (f.names.length > n ? ", …" : "");
+const flowButton = (f, other) => `<li><button class="go" data-pair="${esc([f.from, f.to].sort().join("\n"))}"><span class="n">${f.guesses === f.count ? `${num(f.guesses)} guessed` : count(f.count - f.guesses, "value") + (f.guesses ? ` + ${num(f.guesses)} guessed` : "")}</span>${esc(other)}<span class="what">${names(f, 5)}</span></button></li>`;
+const openIn = () => `<label class="muted">Open code in <select id="editor">${["cursor", "vscode", "windsurf"].map((e) => `<option ${e === editor ? "selected" : ""}>${e}</option>`).join("")}</select></label>`;
+/** From a part or an arrow back to the conversation, once there is one. */
+const back = () => talk.length ? `<button class="back" data-chat style="float:none;display:block;margin-bottom:10px">Back to your questions</button>` : "";
+
+function aboutPanel() {
+  const guesses = F.flows.reduce((n, f) => n + f.guesses, 0), all = F.flows.reduce((n, f) => n + f.count, 0);
+  const own = F.aside.filter((a) => a.why !== "test files");
+  const missed = F.unfollowed.reduce((n, u) => n + u.imports, 0);
+  return `${back()}<h2>About this picture</h2>
+    <p>Each block is a main part of the code. Taller means more code. Stronger colour means more data moves through it. Parts on the left use the ones to their right.</p>
+    <div class="note">
+      ${all ? `<p>${Math.round(100 * (all - guesses) / all)}% of these flows are proven by the code. The rest are guesses, through calls Vena can't see into.</p>` : ""}
+      ${missed ? `<p>Vena couldn't follow ${count(missed, "import")} (${F.unfollowed.slice(0, 4).map((u) => `<code>${esc(u.name)}</code>`).join(", ")}${F.unfollowed.length > 4 ? ", …" : ""}), so some arrows may be missing or too thin.</p>` : ""}
+      ${F.skipped.length ? `<p>${count(F.skipped.length, "file")} couldn't be read: ${F.skipped.slice(0, 3).map((s) => `<code>${esc(s.file)}</code>`).join(", ")}${F.skipped.length > 3 ? ", …" : ""}.</p>` : ""}
+      ${F.aside.length ? `<p>Left out: ${[...F.aside.filter((a) => a.why === "test files").map((a) => `tests (${count(a.files, "file")})`), ...(own.length ? [`${count(own.length, "separate package")} nothing else here uses (${own.slice(0, 3).map((a) => `<code>${esc(a.name)}</code>`).join(", ")}${own.length > 3 ? ", …" : ""})`] : [])].join("; ")}.</p>` : ""}
+    </div>`;
+}
+function partPanel(id) {
+  const p = P[id], into = F.flows.filter((f) => f.to === id), from = F.flows.filter((f) => f.from === id);
+  const ext = (way) => F.outside.map((o) => [o, (way === "in" ? o.gives : o.takes)[id] ?? 0]).filter(([, n]) => n).sort((a, b) => b[1] - a[1]).slice(0, 10);
+  const extList = (way, title) => ext(way).length ? `<h3>${title}</h3><div class="chips">${ext(way).map(([o, n]) => `<span>${esc(o.name)} <i>${num(n)}</i></span>`).join("")}</div>` : "";
+  return `${back()}<h2>${esc(p.name)}</h2><p class="muted">${esc(p.id.replace(/\/[*.]$/, "").replace(/^\.$/, "the project's own folder"))} · ${count(p.files, "file")} · ${count(p.lines, "line")}</p>
+    <h3>Gets data from</h3>${into.length ? `<ul class="list">${into.map((f) => flowButton(f, P[f.from].name)).join("")}</ul>` : `<p class="muted">No other part.</p>`}
+    <h3>Sends data to</h3>${from.length ? `<ul class="list">${from.map((f) => flowButton(f, P[f.to].name)).join("")}</ul>` : `<p class="muted">No other part.</p>`}
+    ${extList("in", "Comes in from outside")}${extList("out", "Goes out to")}
+    <h3>Biggest things inside</h3><div class="chips">${p.inside.map((i) => `<span>${esc(i.name.split("/").slice(-2).join("/"))}${i.files > 1 ? ` <i>${num(i.files)}</i>` : ""}</span>`).join("")}</div>`;
+}
+function pairPanel(key) {
+  const pair = pairs.get(key);
+  return `${back()}<h2>${esc(P[pair.flows[0].from].name)} and ${esc(P[pair.flows[0].to].name)}</h2>${openIn()}` + pair.flows.map((f) => `
+    <h3>${esc(P[f.from].name)} → ${esc(P[f.to].name)}</h3>
+    <p class="muted">${count(f.count, "value")}: ${num(f.count - f.results)} passed in, ${num(f.results)} handed back as results${f.guesses ? `; ${num(f.guesses)} guessed` : ""}</p>
+    <div class="chips">${f.names.map((n) => `<span>${esc(n.name)}${n.count > 1 ? ` <i>${num(n.count)}</i>` : ""}</span>`).join("")}</div>
+    ${f.examples.slice(0, 6).map((e) => `<div class="ex"><code>${esc(e.what)}</code>${e.into !== e.what ? ` into <code>${esc(e.into)}</code>` : ""}${e.guessed ? ` <span class="guess">guessed</span>` : ""}<code class="src">${esc(e.code)}</code>${link(e)}</div>`).join("")}`).join("");
+}
+function extPanel([name, way]) {
+  const o = F.outside.find((x) => x.name === name), side = way === "in" ? o.gives : o.takes;
+  return `${back()}<h2>${esc(name)}</h2><p class="muted">${way === "in" ? "Outside code that data comes in from" : "Outside code that data goes out to"} · ${count(sum(side), "value")}</p>${openIn()}
+    <h3>${way === "in" ? "Used by" : "Sent from"}</h3><ul class="list">${Object.entries(side).sort((a, b) => b[1] - a[1]).map(([id, n]) => `<li><button class="go" data-part="${esc(id)}"><span class="n">${num(n)}</span>${esc(P[id].name)}</button></li>`).join("")}</ul>
+    <h3>In the code</h3>${o.examples.filter((e) => e.way === way).slice(0, 12).map((e) => `<div class="ex"><code class="src">${esc(e.code)}</code>${link(e)}</div>`).join("")}`;
+}
+/** Claude writes code names in backticks. */
+const told = (text) => esc(text).replace(/`([^`]+)`/g, "<code>$1</code>");
+/** The conversation: { question, doing } while Claude works, then { question, answer } or { question, failed }. */
+const talk = [];
+let chatOpen = false;
+function turn(t, i) {
+  const a = t.answer, lit = a && chosen.answer === a;
+  if (!a) return `<section class="turn" data-turn="${i}"><p class="asked">${esc(t.question)}</p><p class="muted doing">${esc(t.failed ?? t.doing)}</p></section>`;
+  const unsure = a.kind === "path" && a.steps.some((s, n) => { const b = a.steps[n - 1]; return b && P[b.part] && P[s.part] && b.part !== s.part && !F.flows.some((f) => f.from === b.part && f.to === s.part && f.guesses < f.count); });
+  return `<section class="turn" data-turn="${i}"><p class="asked">${esc(t.question)}</p><p class="said">${told(a.answer)}</p>` + (!lit ? `<button class="show" data-show="${i}">${a.steps.length ? `Show its ${count(a.steps.length, "step")} on the map` : "Show this answer"}</button>` : `
+    ${a.steps.length ? `<ol class="steps">${a.steps.map((s, n) => `<li><b>${n + 1}. ${told(s.what)}</b><br><span class="muted">${esc(P[s.part]?.name ?? "not on the map")}</span><code>${esc(s.code)}</code>${link(s)}</li>`).join("")}</ol>${openIn()}` : ""}
+    <p class="muted">Claude wrote this answer. Vena checked that every line above exists, not that the explanation is right.${unsure ? " Vena has no proof of data moving along the dashed arrows." : ""}${a.dropped ? ` ${count(a.dropped, "step")} left out for pointing at no real line.` : ""}</p>`) + `</section>`;
+}
+function choose(next) {
+  chosen = next; hovered = null;
+  const chat = chatOpen && !next.part && !next.pair && !next.ext && !next.about;
+  document.body.classList.toggle("open", chatOpen || Object.keys(next).length > 0);
+  $("name").textContent = chat ? "Your questions" : "Details";
+  $("reopen").hidden = chatOpen || !talk.length;
+  $("view").innerHTML = chat ? talk.map(turn).join("") : next.part ? partPanel(next.part) : next.pair ? pairPanel(next.pair) : next.ext ? extPanel(next.ext) : next.about ? aboutPanel() : "";
+  $("view").scrollTop = 0; draw();
+}
+/** Bring one question to the top of the conversation. */
+const turnTo = (i) => { const el = document.querySelector(`[data-turn="${i}"]`); if (el) $("view").scrollTop = el.offsetTop - $("view").offsetTop - 16; };
+const latest = () => { const i = talk.findLastIndex((t) => t.answer); return i < 0 ? {} : { answer: talk[i].answer }; };
+const openChat = (next = latest()) => { chatOpen = true; choose(next); turnTo(next.answer ? talk.findIndex((t) => t.answer === next.answer) : talk.length - 1); };
+
+document.addEventListener("click", (ev) => {
+  const t = ev.target.closest("[data-part],[data-pair],[data-ext],[data-about],[data-reset],[data-chat],[data-show],[data-reopen]");
+  if (!t) { if (ev.target.closest("main")) choose({}); return; }
+  const d = t.dataset;
+  if (d.reset !== undefined) { chatOpen = false; choose({}); }
+  else if (d.show !== undefined) openChat({ answer: talk[d.show].answer });
+  else if (d.chat !== undefined || d.reopen !== undefined) openChat();
+  else choose(d.part !== undefined ? { part: d.part } : d.pair ? { pair: d.pair } : d.ext ? { ext: [d.ext, d.way] } : { about: true });
+});
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") choose({}); });
+const look = (ev) => {
+  if (Object.keys(chosen).length) return;
+  const t = ev.target.closest?.(".part,[data-ext]"), next = !t ? null : t.dataset.part !== undefined ? { part: t.dataset.part } : { ext: [t.dataset.ext, t.dataset.way] };
+  if (JSON.stringify(next) !== JSON.stringify(hovered)) { hovered = next; draw(); }
+};
+document.addEventListener("mouseover", look); document.addEventListener("focusin", look);
+document.addEventListener("change", (ev) => { if (ev.target.id === "editor") { editor = ev.target.value; try { localStorage.setItem("vena-editor", editor); } catch {} choose(chosen); } });
+
+/* ---- questions: the server that opened this page passes them to Claude Code */
+let asking = null, session;
+$("ask").hidden = !F.ask;
+// Only the button stops Claude: Enter, with the next question half written, must not.
+$("send").addEventListener("click", (ev) => { if (asking) { ev.preventDefault(); asking.abort(); } });
+$("ask").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (asking) return;
+  const question = $("question").value.trim();
+  if (!question) return;
+  // From the first question on, the box lives in the sidebar, under the conversation.
+  if (!$("panel").contains($("ask"))) $("panel").append($("ask"));
+  const mine = asking = new AbortController(), since = Date.now(), t = { question }, i = talk.push(t) - 1;
+  let doing = "Starting Claude";
+  const show = () => { t.doing = `${doing}… ${Math.round((Date.now() - since) / 1000)}s`; const el = document.querySelector(`[data-turn="${i}"] .doing`); if (el) el.textContent = t.doing; };
+  const clock = setInterval(show, 1000);
+  show(); $("question").value = ""; $("question").placeholder = "Ask a follow-up"; $("send").textContent = "Stop";
+  openChat({}); $("question").focus();
+  const hear = (line) => {
+    if (!line.trim()) return;
+    const m = JSON.parse(line);
+    if (m.progress) { doing = m.progress; show(); }
+    if (m.error) t.failed = m.error;
+    if (m.answer) { session = m.answer.session; t.answer = m.answer; }
+  };
+  try {
+    const response = await fetch("ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ question, session }), signal: mine.signal });
+    if (!response.ok) throw new Error("The question didn't go through.");
+    const reader = response.body.getReader(), decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n"); buffer = lines.pop(); lines.forEach(hear);
+    }
+    hear(buffer);
+  } catch (error) { t.failed = mine.signal.aborted ? "Stopped." : error instanceof TypeError ? "Can't reach vena-flow. Is it still running in the terminal?" : error.message; }
+  clearInterval(clock); asking = null; $("send").textContent = "Ask";
+  if (!t.answer) { t.failed ??= "No answer came back."; if (!$("question").value) $("question").value = question; }
+  // Someone who closed the sidebar or is looking at a part meanwhile keeps what they see.
+  if (!chatOpen) $("reopen").textContent = t.answer ? "Your answer is ready" : "Show your questions";
+  else if (chosen.part || chosen.pair || chosen.ext || chosen.about) { /* "Back to your questions" leads to it */ }
+  else if (t.answer) openChat({ answer: t.answer });
+  else { choose(chosen); turnTo(i); }
+});
+
+/* ---- the sidebar: drag its edge for its width, its top bar to the other side */
+const widen = (px) => document.body.style.setProperty("--side", `${Math.round(Math.max(300, Math.min(px, Math.max(300, innerWidth - 480))))}px`);
+const isLeft = () => document.body.classList.contains("left");
+const narrow = matchMedia("(max-width: 760px)");
+function drag(el, name, move, end) {
+  el.addEventListener("pointerdown", (ev) => {
+    if (ev.button || narrow.matches || ev.target.closest("button")) return;
+    const from = ev.clientX, stop = new AbortController(), on = { signal: stop.signal };
+    el.setPointerCapture(ev.pointerId); document.body.classList.add(name);
+    const done = (x) => { stop.abort(); document.body.classList.remove(name); end?.(x); };
+    el.addEventListener("pointermove", (e) => move(e.clientX, e.clientX - from), on);
+    el.addEventListener("pointerup", (e) => done(e.clientX - from), on);
+    el.addEventListener("pointercancel", () => done(0), on);
+  });
+}
+drag($("grip"), "sizing", (x) => widen(isLeft() ? x : innerWidth - x));
+drag($("bar"), "moving", (_, by) => { $("panel").style.transform = `translateX(${by}px)`; }, (by) => {
+  const r = $("panel").getBoundingClientRect();
+  $("panel").style.transform = "";
+  if (by) document.body.classList.toggle("left", r.left + r.width / 2 < innerWidth / 2);
+});
+$("grip").addEventListener("keydown", (ev) => {
+  const by = ev.key === "ArrowLeft" ? -24 : ev.key === "ArrowRight" ? 24 : 0;
+  if (by) { ev.preventDefault(); widen($("panel").offsetWidth + (isLeft() ? by : -by)); }
+});
+addEventListener("resize", () => { if (document.body.style.getPropertyValue("--side")) widen($("panel").offsetWidth || 400); });
+
+const resized = new ResizeObserver(draw);
+renderSides();
+// A link can point at one part: #part=packages/lib
+const wanted = new URLSearchParams(location.hash.slice(1)).get("part");
+choose(P[wanted] ? { part: wanted } : {});
+resized.observe($("stage"));
+</script>
+</body>
+</html>

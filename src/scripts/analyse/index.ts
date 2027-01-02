@@ -206,9 +206,11 @@ export function skippedFile(file: string, error: unknown): { file: string, reaso
   return { file, reason: String((error as Error).message).split("\n")[0]! };
 }
 
-/** Steps 0 and 1: find the project's files, then read and walk each one. */
-export async function readProject(projectDir: string): Promise<ProjectRecords> {
-  const { sourcePaths, packageJsonPaths } = await listProject(projectDir);
+/** Steps 0 and 1: find the project's files, then read and walk each one.
+ *  `keep` leaves files out, by absolute path, as if they weren't there. */
+export async function readProject(projectDir: string, keep: (path: string) => boolean = () => true): Promise<ProjectRecords> {
+  const listed = await listProject(projectDir);
+  const sourcePaths = listed.sourcePaths.filter(keep), packageJsonPaths = listed.packageJsonPaths.filter(keep);
   const resolveSpecifier = specifierResolver(
     new Set(sourcePaths), await readPathsConfig(projectDir), await readWorkspacePackages(packageJsonPaths));
 
