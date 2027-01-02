@@ -7,7 +7,6 @@
     "vena": "./src/scripts/flow.ts",
     "vena-trace": "./src/scripts/query/cli.ts",
     "vena-map": "./src/scripts/map/cli.ts",
-    "vena-flow": "./src/scripts/overview/cli.ts",
     "vena-mcp": "./src/scripts/mcp/server.ts"
   },
   "scripts": {
